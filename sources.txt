@@ -1,4 +1,100 @@
-# 1行に1つずつ、RSSフィードまたはWebサイトのURLを記載（#で始まる行はメモ扱い）
+# ==========================================
+# 1. 総合ニュース・社会・政治・国際
+# ==========================================
+https://www.nhk.or.jp/rss/news/cat0.xml
+https://www.nhk.or.jp/rss/news/cat1.xml
+https://www.nhk.or.jp/rss/news/cat4.xml
+https://www.nhk.or.jp/rss/news/cat5.xml
+https://www.nhk.or.jp/rss/news/cat6.xml
+https://feeds.bbci.co.uk/japanese/rss.xml
+
+# ==========================================
+# 3. ビジネス・経済・金融・キャリア
+# ==========================================
+https://toyokeizai.net/list/feed/rss
+https://diamond.jp/list/feed/rss
+https://president.jp/list/rss
+https://www.sbbit.jp/rss/HotTopics.rss
+https://b.hatena.ne.jp/hotentry/economics.rss
+
+# ==========================================
+# 4. 科学・宇宙・テクノロジー考察
+# ==========================================
+https://www.nhk.or.jp/rss/news/cat3.xml
+https://sorae.info/feed
+https://nazology.kusuguru.co.jp/feed
+https://wired.jp/feed/rss
+
+# ==========================================
+# 5. トレンド・ライフハック・教養・社会話題
+# ==========================================
+https://www.lifehacker.jp/feed/index.xml
+https://www.gizmodo.jp/index.xml
+https://b.hatena.ne.jp/hotentry/all.rss
+https://b.hatena.ne.jp/hotentry/knowledge.rss
+https://b.hatena.ne.jp/hotentry/life.rss
+
+# ==========================================
+# 6. キーワード横断自動収集（Googleニュース）
+# ==========================================
+https://news.google.com/rss/search?q=生成AI+OR+LLM&hl=ja&gl=JP&ceid=JP:ja
+https://news.google.com/rss/search?q=サイバー攻撃+OR+脆弱性&hl=ja&gl=JP&ceid=JP:ja
+https://news.google.com/rss/search?q=半導体+OR+NVIDIA+OR+TSMC&hl=ja&gl=JP&ceid=JP:ja
+https://news.google.com/rss/search?q=法改正+OR+デジタル庁&hl=ja&gl=JP&ceid=JP:ja
+# ==========================================
+# 7. 匿名掲示板・長文投稿（はてな匿名ダイアリー・主要まとめ）
+# ==========================================
+https://anond.hatelabo.jp/rss
+https://alfalfalfa.com/index.rdf
+http://blog.livedoor.jp/itsoku/index.rdf
+http://blog.livedoor.jp/nwknews/index.rdf
+http://hamusoku.com/index.rdf
+http://blog.livedoor.jp/goldennews/index.rdf
+http://lifehack2ch.livedoor.biz/index.rdf
+
+# ==========================================
+# 8. 海外巨大掲示板（Reddit 各主要板・Hacker News議論板）
+# ==========================================
+https://www.reddit.com/r/japan/.rss
+https://www.reddit.com/r/news/.rss
+https://www.reddit.com/r/worldnews/.rss
+https://www.reddit.com/r/technology/.rss
+https://www.reddit.com/r/artificial/.rss
+https://www.reddit.com/r/LocalLLaMA/.rss
+https://hnrss.org/ask
+https://hnrss.org/show
+
+# ==========================================
+# 9. SNS議論まとめ・ネット世論（Togetter・ガールズちゃんねる等）
+# ==========================================
+https://togetter.com/rss/hot
+https://togetter.com/rss/index
+https://girlschannel.net/feed/
+
+# ==========================================
+# 10. Q&A掲示板の話題スレッド横断収集（知恵袋・発言小町・教えて!goo）
+# ==========================================
+https://news.google.com/rss/search?q=site:detail.chiebukuro.yahoo.co.jp&hl=ja&gl=JP&ceid=JP:ja
+https://news.google.com/rss/search?q=site:komachi.yomiuri.co.jp&hl=ja&gl=JP&ceid=JP:ja
+https://news.google.com/rss/search?q=site:oshiete.goo.ne.jp&hl=ja&gl=JP&ceid=JP:ja
+
+# ==========================================
+# 11. 技術系スレッド・ガジェット掲示板（Zennスクラップ等）
+# ==========================================
+https://zenn.dev/scraps/feed
+
+# ==========================================
+# 2. IT・AI・プログラミング・ハードウェア
+# ==========================================
 https://www.publickey1.jp/atom.xml
 https://gigazine.net/news/rss_2.0/
+https://rss.itmedia.co.jp/rss/2.0/news_bursts.xml
+https://rss.itmedia.co.jp/rss/2.0/aiplus.xml
+https://pc.watch.impress.co.jp/data/rss/1.0/pcw/feed.rdf
+https://internet.watch.impress.co.jp/data/rss/1.0/iw/feed.rdf
+https://forest.watch.impress.co.jp/data/rss/1.0/wf/feed.rdf
 https://zenn.dev/feed
+https://qiita.com/popular-items/feed.atom
+https://b.hatena.ne.jp/hotentry/it.rss
+https://hnrss.org/frontpage
+
