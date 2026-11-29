@@ -1,0 +1,47 @@
+name: Mobile Instant Clipper
+
+on:
+  repository_dispatch:
+    types: [clip_url]
+  schedule:
+    - cron: '30 18 * * *'
+
+jobs:
+  process_clip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools
+        run: |
+          npm install -g single-file-cli
+          npx playwright install chromium --with-deps
+          curl -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          unzip -q rclone-current-linux-amd64.zip
+          sudo cp rclone-*-linux-amd64/rclone /usr/local/bin/
+          pip install trafilatura pandas pyarrow pypdf
+
+      - name: Configure rclone
+        run: |
+          mkdir -p ~/.config/rclone
+          cat << 'EOF' > ~/.config/rclone/rclone.conf
+          [gdrive]
+          type = drive
+          client_id = ${{ secrets.RCLONE_CLIENT_ID }}
+          client_secret = ${{ secrets.RCLONE_CLIENT_SECRET }}
+          scope = drive
+          token = ${{ secrets.RCLONE_TOKEN }}
+          EOF
+
+      - name: Run Mobile Clipper
+        env:
+          TARGET_URL: ${{ github.event.client_payload.url }}
+        run: python mobile_clipper.py
