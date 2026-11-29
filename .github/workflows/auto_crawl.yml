@@ -1,0 +1,62 @@
+name: Auto Web Crawler
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 21 * * *'
+    - cron: '15 9 * * *'
+
+concurrency:
+  group: auto-web-crawler
+  cancel-in-progress: false
+
+jobs:
+  crawl_sources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools
+        run: |
+          curl -fsSL -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          unzip -q rclone-current-linux-amd64.zip
+          sudo cp rclone-*-linux-amd64/rclone /usr/local/bin/
+          pip install --quiet trafilatura feedparser pandas pyarrow
+
+      - name: Configure rclone
+        env:
+          CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
+          TOKEN_JSON: ${{ secrets.RCLONE_TOKEN }}
+        run: |
+          python3 -c '
+          import json, os
+          from pathlib import Path
+
+          cid = os.environ["CLIENT_ID"].strip().replace("\n", "").replace("\r", "")
+          csec = os.environ["CLIENT_SECRET"].strip().replace("\n", "").replace("\r", "")
+          tok_data = json.loads(os.environ["TOKEN_JSON"].strip())
+          if "refresh_token" not in tok_data:
+              raise ValueError("RCLONE_TOKEN に refresh_token が含まれていません。")
+          tok_data.pop("expires_in", None)
+          tok_data["expiry"] = "2000-01-01T00:00:00Z"
+          tok_clean = json.dumps(tok_data, separators=(",", ":"))
+
+          conf_dir = Path.home() / ".config/rclone"
+          conf_dir.mkdir(parents=True, exist_ok=True)
+          (conf_dir / "rclone.conf").write_text(
+              f"[gdrive]\ntype = drive\nclient_id = {cid}\nclient_secret = {csec}\nscope = drive\ntoken = {tok_clean}\n",
+              encoding="utf-8",
+          )
+          '
+
+      - name: Run Auto Crawler
+        run: python auto_crawler.py
