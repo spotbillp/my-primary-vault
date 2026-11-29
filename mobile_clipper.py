@@ -18,20 +18,17 @@ JST = timezone(timedelta(hours=9))
 
 
 def sanitize_text(text: str) -> str:
-    """Parquet保存時のUnicodeサロゲートエラーを防ぐため不正文字を除去"""
     if not text:
         return ""
     return text.encode("utf-8", errors="ignore").decode("utf-8")
 
 
 def sanitize_filename(name: str, max_len: int = 60) -> str:
-    """ファイルシステムでエラーになる記号や長すぎる名前を安全な文字列へ変換"""
     cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", name).strip(" ._")
     return (cleaned[:max_len] if cleaned else "document")
 
 
 def run_rclone(args: list[str], step_name: str):
-    """Google Driveの一時的な通信エラーに備え自動リトライ付きで実行"""
     cmd = ["rclone", "--retries", "3", "--low-level-retries", "10"] + args
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -63,8 +60,25 @@ def find_browser_path() -> str | None:
     return None
 
 
+def is_captcha_blocked(html_content: str, extracted_text: str) -> bool:
+    """中身がCAPTCHAやアクセス拒否のブロック画面かを判定する"""
+    if len(extracted_text.strip()) >= 400:
+        return False
+    lower_html = html_content.lower()
+    block_markers = (
+        "unusual traffic",
+        "g-recaptcha",
+        "cf-turnstile",
+        "cf-challenge",
+        "just a moment...",
+        "attention required! | cloudflare",
+        "ロボットではありません",
+        "異常なトラフィック",
+    )
+    return any(marker in lower_html for marker in block_markers)
+
+
 def save_html_with_fallback(url: str, local_html: Path):
-    """single-fileで保存を試み、タイムアウトや失敗時は生HTMLを救済保存する"""
     browser_args = (
         '["--no-sandbox", "--disable-setuid-sandbox", '
         '"--disable-blink-features=AutomationControlled", '
@@ -105,9 +119,6 @@ def clip_url_from_mobile(raw_input: str):
         raise ValueError(f"有効なURLが見つかりません: {raw_input}")
 
     parsed = urlparse(url)
-    if "google." in parsed.netloc and parsed.path.startswith("/search"):
-        print("[WARN] Google検索結果ページはCAPTCHAになりやすいため、検索結果から開いた先の記事URLを共有してください。")
-
     print(f"[DEBUG] 抽出したURL: {url}")
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     now = datetime.now(JST)
@@ -140,6 +151,13 @@ def clip_url_from_mobile(raw_input: str):
 
     title = sanitize_text(title)
     text = sanitize_text(text)
+
+    if is_captcha_blocked(html_content, text):
+        local_html.unlink(missing_ok=True)
+        raise RuntimeError(
+            "対象サイト側でCAPTCHA/ボット検知が発動したためDriveへの保存を中止しました。"
+            "Chromeの「共有＞印刷＞PDFとして保存」で _mobile_inbox へ保存してください。"
+        )
 
     remote_html = f"{RCLONE_REMOTE}/mobile_clips/html/{month_str}/{html_filename}"
     run_rclone(["moveto", str(local_html), remote_html], step_name="rclone (Google Drive転送)")
