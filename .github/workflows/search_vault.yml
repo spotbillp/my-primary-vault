@@ -1,0 +1,80 @@
+name: Search Vault
+
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: '検索キーワード（スペース区切りでAND検索、-単語 で除外）'
+        required: true
+        type: string
+      domain:
+        description: 'サイト絞り込み（任意・例: publickey / reddit / zenn）'
+        required: false
+        default: ''
+        type: string
+      month:
+        description: '保存月で絞り込み（任意・例: 2026-11）'
+        required: false
+        default: ''
+        type: string
+      limit:
+        description: '最大表示件数（初期値: 30）'
+        required: false
+        default: '30'
+        type: string
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools
+        run: |
+          curl -fsSL -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          unzip -q rclone-current-linux-amd64.zip
+          sudo cp rclone-*-linux-amd64/rclone /usr/local/bin/
+          pip install --quiet pandas pyarrow
+
+      - name: Configure rclone
+        env:
+          CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
+          TOKEN_JSON: ${{ secrets.RCLONE_TOKEN }}
+        run: |
+          python3 -c '
+          import json, os
+          from pathlib import Path
+
+          cid = os.environ["CLIENT_ID"].strip().replace("\n", "").replace("\r", "")
+          csec = os.environ["CLIENT_SECRET"].strip().replace("\n", "").replace("\r", "")
+          tok_data = json.loads(os.environ["TOKEN_JSON"].strip())
+          if "refresh_token" not in tok_data:
+              raise ValueError("RCLONE_TOKEN に refresh_token が含まれていません。")
+          tok_data.pop("expires_in", None)
+          tok_data["expiry"] = "2000-01-01T00:00:00Z"
+          tok_clean = json.dumps(tok_data, separators=(",", ":"))
+
+          conf_dir = Path.home() / ".config/rclone"
+          conf_dir.mkdir(parents=True, exist_ok=True)
+          (conf_dir / "rclone.conf").write_text(
+              f"[gdrive]\ntype = drive\nclient_id = {cid}\nclient_secret = {csec}\nscope = drive\ntoken = {tok_clean}\n",
+              encoding="utf-8",
+          )
+          '
+
+      - name: Search Vault Index
+        env:
+          SEARCH_QUERY: ${{ github.event.inputs.query }}
+          DOMAIN_FILTER: ${{ github.event.inputs.domain }}
+          MONTH_FILTER: ${{ github.event.inputs.month }}
+          MAX_RESULTS: ${{ github.event.inputs.limit }}
+        run: python search_vault.py
