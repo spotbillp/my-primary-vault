@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,9 +25,16 @@ def run_cmd(cmd: list[str], step_name: str):
 
 
 def extract_clean_url(raw_text: str) -> str:
-    """Android共有テキスト（タイトル＋改行＋URL）からURL部分だけを抽出"""
     match = re.search(r"https?://[^\s\"'<>]+", raw_text)
     return match.group(0) if match else ""
+
+
+def find_browser_path() -> str | None:
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
 
 
 def clip_url_from_mobile(raw_input: str):
@@ -45,12 +53,18 @@ def clip_url_from_mobile(raw_input: str):
     html_filename = f"{now.strftime('%Y%m%d_%H%M%S')}_{domain}_{url_hash}.html"
     local_html = WORK_DIR / html_filename
 
-    run_cmd([
+    cmd = [
         "single-file",
         url,
         str(local_html),
         "--browser-args", '["--no-sandbox", "--disable-setuid-sandbox"]',
-    ], step_name="single-file (ページ保存)")
+    ]
+    browser_path = find_browser_path()
+    if browser_path:
+        print(f"[DEBUG] 使用ブラウザ: {browser_path}")
+        cmd.extend(["--browser-executable-path", browser_path])
+
+    run_cmd(cmd, step_name="single-file (ページ保存)")
 
     html_content = local_html.read_text(encoding="utf-8", errors="ignore")
     extracted = trafilatura.bare_extraction(
@@ -59,10 +73,14 @@ def clip_url_from_mobile(raw_input: str):
         include_links=True,
         include_tables=True,
         output_format="markdown",
-    ) or {}
+    )
+    if hasattr(extracted, "as_dict"):
+        extracted = extracted.as_dict()
+    elif not isinstance(extracted, dict):
+        extracted = {}
 
-    title = extracted.get("title", "無題の記事")
-    text = extracted.get("text", "")
+    title = extracted.get("title") or "無題の記事"
+    text = extracted.get("text") or ""
 
     remote_html = f"{RCLONE_REMOTE}/mobile_clips/html/{month_str}/{html_filename}"
     run_cmd(["rclone", "moveto", str(local_html), remote_html], step_name="rclone (Google Drive転送)")
