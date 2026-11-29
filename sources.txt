@@ -1,0 +1,4 @@
+# 1行に1つずつ、RSSフィードまたはWebサイトのURLを記載（#で始まる行はメモ扱い）
+https://www.publickey1.jp/atom.xml
+https://gigazine.net/news/rss_2.0/
+https://zenn.dev/feed
