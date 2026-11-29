@@ -41,7 +41,12 @@ jobs:
 
           cid = os.environ["CLIENT_ID"].strip().replace("\n", "").replace("\r", "")
           csec = os.environ["CLIENT_SECRET"].strip().replace("\n", "").replace("\r", "")
-          tok_clean = json.dumps(json.loads(os.environ["TOKEN_JSON"].strip()), separators=(",", ":"))
+          tok_data = json.loads(os.environ["TOKEN_JSON"].strip())
+          if "refresh_token" not in tok_data:
+              raise ValueError("RCLONE_TOKEN に refresh_token が含まれていません。Pydroid 3 で再認証してください。")
+          tok_data.pop("expires_in", None)
+          tok_data["expiry"] = "2000-01-01T00:00:00Z"
+          tok_clean = json.dumps(tok_data, separators=(",", ":"))
 
           conf_dir = Path.home() / ".config/rclone"
           conf_dir.mkdir(parents=True, exist_ok=True)
