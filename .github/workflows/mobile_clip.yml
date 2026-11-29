@@ -30,16 +30,26 @@ jobs:
           pip install trafilatura pandas pyarrow pypdf
 
       - name: Configure rclone
+        env:
+          CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
+          TOKEN_JSON: ${{ secrets.RCLONE_TOKEN }}
         run: |
-          mkdir -p ~/.config/rclone
-          cat << 'EOF' > ~/.config/rclone/rclone.conf
-          [gdrive]
-          type = drive
-          client_id = ${{ secrets.RCLONE_CLIENT_ID }}
-          client_secret = ${{ secrets.RCLONE_CLIENT_SECRET }}
-          scope = drive
-          token = ${{ secrets.RCLONE_TOKEN }}
-          EOF
+          python3 -c '
+          import json, os
+          from pathlib import Path
+
+          cid = os.environ["CLIENT_ID"].strip().replace("\n", "").replace("\r", "")
+          csec = os.environ["CLIENT_SECRET"].strip().replace("\n", "").replace("\r", "")
+          tok_clean = json.dumps(json.loads(os.environ["TOKEN_JSON"].strip()), separators=(",", ":"))
+
+          conf_dir = Path.home() / ".config/rclone"
+          conf_dir.mkdir(parents=True, exist_ok=True)
+          (conf_dir / "rclone.conf").write_text(
+              f"[gdrive]\ntype = drive\nclient_id = {cid}\nclient_secret = {csec}\nscope = drive\ntoken = {tok_clean}\n",
+              encoding="utf-8",
+          )
+          '
 
       - name: Run Mobile Clipper
         env:
