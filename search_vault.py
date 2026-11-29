@@ -15,7 +15,7 @@ JST = timezone(timedelta(hours=9))
 
 def sanitize_filename(name: str, max_len: int = 40) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\r\n\t\s　]+', "_", name).strip(" ._")
-    return cleaned[:max_len] if cleaned else "query"
+    return cleaned[:max_len] if cleaned else "ranking"
 
 
 def run_rclone(args: list[str], step_name: str, check: bool = True) -> bool:
@@ -32,10 +32,8 @@ def run_rclone(args: list[str], step_name: str, check: bool = True) -> bool:
 
 
 def parse_query(raw_query: str) -> tuple[list[str], list[str]]:
-    """スペース区切りの検索語を(必須ワードリスト, 除外ワードリスト)に分解"""
     tokens = [t.strip() for t in re.split(r"[\s　]+", raw_query.strip()) if t.strip()]
-    must_have = []
-    must_not = []
+    must_have, must_not = [], []
     for tok in tokens:
         if tok.startswith("-") and len(tok) > 1:
             must_not.append(tok[1:].lower())
@@ -45,7 +43,6 @@ def parse_query(raw_query: str) -> tuple[list[str], list[str]]:
 
 
 def make_snippet(text: str, keywords: list[str], max_len: int = 240) -> str:
-    """最初にキーワードが出現する位置の前後を抜き出して強調表示する"""
     clean_text = re.sub(r"\s+", " ", text).strip()
     if not clean_text:
         return "（本文なし）"
@@ -58,7 +55,7 @@ def make_snippet(text: str, keywords: list[str], max_len: int = 240) -> str:
             first_pos = idx
 
     if first_pos == -1:
-        snippet = clean_text[:max_len]
+        snippet = clean_text[:max_len] + ("..." if len(clean_text) > max_len else "")
     else:
         start = max(0, first_pos - 60)
         end = min(len(clean_text), start + max_len)
@@ -89,12 +86,15 @@ def load_all_indexes() -> pd.DataFrame:
         return pd.DataFrame()
 
     df = pd.concat(dfs, ignore_index=True)
-    for col in ("url", "domain", "title", "published_at", "saved_at", "source_type", "text", "drive_path"):
+    for col in ("url", "domain", "title", "published_at", "saved_at", "source_type", "text", "drive_path", "eval_notes"):
         if col not in df.columns:
             df[col] = ""
         df[col] = df[col].fillna("").astype(str)
 
-    # 同一URLが複数インデックスに存在する場合は最新の記録を残す
+    if "quality_score" not in df.columns:
+        df["quality_score"] = 50
+    df["quality_score"] = pd.to_numeric(df["quality_score"], errors="coerce").fillna(50).astype(int)
+
     df = df.sort_values("saved_at", ascending=False).drop_duplicates(subset=["url"], keep="first")
     return df.reset_index(drop=True)
 
@@ -103,27 +103,25 @@ def run_search():
     raw_query = os.environ.get("SEARCH_QUERY", "").strip()
     domain_filter = os.environ.get("DOMAIN_FILTER", "").strip().lower()
     month_filter = os.environ.get("MONTH_FILTER", "").strip()
+    sort_by = os.environ.get("SORT_BY", "score").strip().lower()
+    try:
+        min_score = max(0, min(100, int(os.environ.get("MIN_SCORE", "55").strip() or "55")))
+    except ValueError:
+        min_score = 55
     try:
         max_results = max(1, min(200, int(os.environ.get("MAX_RESULTS", "30").strip() or "30")))
     except ValueError:
         max_results = 30
 
-    if not raw_query:
-        raise ValueError("検索キーワード（query）が入力されていません。")
-
     must_have, must_not = parse_query(raw_query)
-    print(f"[SEARCH] キーワード: {must_have} / 除外: {must_not} / サイト: '{domain_filter}' / 月: '{month_filter}'")
-
     df = load_all_indexes()
     total_docs = len(df)
-    print(f"[INFO] 検索対象アーカイブ総数: {total_docs} 件")
 
     if total_docs == 0:
-        summary_msg = "## 検索結果: 0 件\n\nまだ Google Drive の `search_index` にデータが保存されていません。先にクローラーを実行してください。\n"
-        write_github_summary(summary_msg)
+        write_github_summary("## 検索結果: 0 件\n\nまだ Google Drive にデータが保存されていません。\n")
         return
 
-    # 1. 月・ドメインによる事前絞り込み
+    df = df[df["quality_score"] >= min_score]
     if month_filter:
         df = df[df["saved_at"].str.startswith(month_filter)]
     if domain_filter:
@@ -132,58 +130,55 @@ def run_search():
             | df["url"].str.lower().str.contains(re.escape(domain_filter), regex=True)
         ]
 
-    # 2. 全文AND検索＆除外フィルタ＆関連度スコア計算
     matched_rows = []
     for _, row in df.iterrows():
         title_low = row["title"].lower()
         text_low = row["text"].lower()
         combined = f"{title_low}\n{text_low}\n{row['domain'].lower()}"
 
-        if any(ng in combined for ng in must_not):
+        if must_not and any(ng in combined for ng in must_not):
             continue
-        if not all(kw in combined for kw in must_have):
+        if must_have and not all(kw in combined for kw in must_have):
             continue
 
-        # タイトル一致を重み付けし、出現回数が多い順に並べる
-        score = 0
-        for kw in must_have:
-            score += title_low.count(kw) * 10
-            score += text_low.count(kw)
+        kw_bonus = sum((title_low.count(kw) * 5 + text_low.count(kw)) for kw in must_have)
+        total_rank = (row["quality_score"] * 10) + kw_bonus
+        matched_rows.append((total_rank, int(row["quality_score"]), row["saved_at"], row))
 
-        matched_rows.append((score, row["saved_at"], row))
+    if sort_by == "date":
+        matched_rows.sort(key=lambda x: (x[2], x[1]), reverse=True)
+    else:
+        matched_rows.sort(key=lambda x: (x[0], x[2]), reverse=True)
 
-    matched_rows.sort(key=lambda x: (x[0], x[1]), reverse=True)
     total_hits = len(matched_rows)
-    top_rows = [item[2] for item in matched_rows[:max_results]]
+    top_rows = [item[3] for item in matched_rows[:max_results]]
 
     now = datetime.now(JST)
+    heading_label = f"`{raw_query}`" if raw_query else "高評価記事ランキング（全ジャンル）"
     lines = [
-        f"# Vault 横断検索結果: `{raw_query}`",
+        f"# Vault 評価・検索レポート: {heading_label}",
         "",
-        f"- **検索日時:** {now.strftime('%Y-%m-%d %H:%M:%S')} (JST)",
-        f"- **検索対象総数:** {total_docs:,} 件",
-        f"- **ヒット件数:** {total_hits:,} 件（上位 {len(top_rows)} 件を表示）",
+        f"- **実行日時:** {now.strftime('%Y-%m-%d %H:%M:%S')} (JST)",
+        f"- **アーカイブ総数:** {total_docs:,} 件 / **基準クリア（{min_score}点以上）:** {total_hits:,} 件",
+        f"- **並び順:** {'品質スコア優先' if sort_by != 'date' else '新着順'}（上位 {len(top_rows)} 件を表示）",
+        "",
+        "---",
+        "",
     ]
-    if domain_filter:
-        lines.append(f"- **サイト絞り込み:** `{domain_filter}`")
-    if month_filter:
-        lines.append(f"- **保存月絞り込み:** `{month_filter}`")
-    lines.extend(["", "---", ""])
 
     if not top_rows:
-        lines.append("条件に一致する記事・投稿は見つかりませんでした。キーワードを短くするか、別の言葉で試してください。")
+        lines.append(f"条件（最低スコア {min_score}点以上）に一致する記事はありませんでした。最低スコアを下げて再試行してください。")
     else:
-        # クイック一覧テーブル
         lines.extend([
-            "## ヒット一覧",
+            "## 評価ランク一覧",
             "",
-            "| No. | 保存日時 | サイト | タイトル |",
-            "| :--- | :--- | :--- | :--- |",
+            "| No. | 評価 | サイト | タイトル | 評価内訳 |",
+            "| :--- | :--- | :--- | :--- | :--- |",
         ])
         for idx, r in enumerate(top_rows, 1):
-            saved_short = r["saved_at"][:16].replace("T", " ")
-            safe_title = r["title"].replace("|", "｜").replace("\n", " ")[:60]
-            lines.append(f"| {idx} | {saved_short} | `{r['domain']}` | [{safe_title}]({r['url']}) |")
+            safe_title = r["title"].replace("|", "｜").replace("\n", " ")[:55]
+            notes = r["eval_notes"] or "旧データ"
+            lines.append(f"| {idx} | **{r['quality_score']}点** | `{r['domain']}` | [{safe_title}]({r['url']}) | {notes} |")
 
         lines.extend(["", "---", "", "## 抜粋・本文プレビュー", ""])
 
@@ -191,10 +186,10 @@ def run_search():
             snippet = make_snippet(r["text"], must_have)
             escaped_body = html.escape(r["text"])
             lines.extend([
-                f"### {idx}. {r['title']}",
+                f"### {idx}. [{r['quality_score']}点] {r['title']}",
+                f"- **評価内訳:** {r['eval_notes'] or '旧データ'}",
                 f"- **URL:** {r['url']}",
                 f"- **サイト:** `{r['domain']}` / **保存日時:** {r['saved_at'][:19].replace('T', ' ')}",
-                f"- **Drive保存先:** `{r['drive_path']}`",
                 "",
                 f"> {snippet}",
                 "",
@@ -210,17 +205,14 @@ def run_search():
             ])
 
     report_md = "\n".join(lines)
-
-    # 1. Google Drive に検索結果Markdownを保存
     safe_q = sanitize_filename(raw_query)
-    report_filename = f"search_{now.strftime('%Y%m%d_%H%M%S')}_{safe_q}.md"
+    report_filename = f"eval_{now.strftime('%Y%m%d_%H%M%S')}_{safe_q}.md"
     local_report = WORK_DIR / report_filename
     local_report.write_text(report_md, encoding="utf-8")
     remote_report = f"{RCLONE_REMOTE}/_search_results/{report_filename}"
-    run_rclone(["moveto", str(local_report), remote_report], "検索結果レポート保存")
-    print(f"[SEARCH DONE] {total_hits} 件ヒット -> {remote_report}")
+    run_rclone(["moveto", str(local_report), remote_report], "評価レポート保存")
+    print(f"[DONE] {total_hits} 件抽出 -> {remote_report}")
 
-    # 2. GitHub Actions の画面下部（Summary）にも直接表示（1MB上限対策付き）
     write_github_summary(report_md[:850_000])
 
 
