@@ -1,10 +1,15 @@
 name: Mobile Instant Clipper
 
 on:
+  workflow_dispatch:
   repository_dispatch:
     types: [clip_url]
   schedule:
     - cron: '30 18 * * *'
+
+concurrency:
+  group: mobile-instant-clipper
+  cancel-in-progress: false
 
 jobs:
   process_clip:
@@ -23,11 +28,10 @@ jobs:
       - name: Install tools
         run: |
           npm install -g single-file-cli
-          npx playwright install chromium --with-deps
-          curl -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          curl -fsSL -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
           unzip -q rclone-current-linux-amd64.zip
           sudo cp rclone-*-linux-amd64/rclone /usr/local/bin/
-          pip install trafilatura pandas pyarrow pypdf
+          pip install --quiet trafilatura pandas pyarrow pypdf
 
       - name: Configure rclone
         env:
