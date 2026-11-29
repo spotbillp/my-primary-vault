@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,11 +14,28 @@ WORK_DIR = Path("./mobile_work")
 RCLONE_REMOTE = "gdrive:Primary_Vault_5TB"
 
 
-def run_cmd(cmd: list[str]):
-    subprocess.run(cmd, check=True)
+def run_cmd(cmd: list[str], step_name: str):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"[ERROR in {step_name}]")
+        print(res.stdout[-1500:])
+        print(res.stderr[-1500:])
+        raise RuntimeError(f"{step_name} failed with exit code {res.returncode}")
 
 
-def clip_url_from_mobile(url: str):
+def extract_clean_url(raw_text: str) -> str:
+    """Android共有テキスト（タイトル＋改行＋URL）からURL部分だけを抽出"""
+    match = re.search(r"https?://[^\s\"'<>]+", raw_text)
+    return match.group(0) if match else ""
+
+
+def clip_url_from_mobile(raw_input: str):
+    print(f"[DEBUG] 受信データ: {repr(raw_input)}")
+    url = extract_clean_url(raw_input)
+    if not url:
+        raise ValueError(f"有効なURLが見つかりません: {raw_input}")
+
+    print(f"[DEBUG] 抽出したURL: {url}")
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
     url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
@@ -32,7 +50,7 @@ def clip_url_from_mobile(url: str):
         url,
         str(local_html),
         "--browser-args", '["--no-sandbox", "--disable-setuid-sandbox"]',
-    ])
+    ], step_name="single-file (ページ保存)")
 
     html_content = local_html.read_text(encoding="utf-8", errors="ignore")
     extracted = trafilatura.bare_extraction(
@@ -47,7 +65,7 @@ def clip_url_from_mobile(url: str):
     text = extracted.get("text", "")
 
     remote_html = f"{RCLONE_REMOTE}/mobile_clips/html/{month_str}/{html_filename}"
-    run_cmd(["rclone", "moveto", str(local_html), remote_html])
+    run_cmd(["rclone", "moveto", str(local_html), remote_html], step_name="rclone (Google Drive転送)")
 
     if text:
         pq_path = WORK_DIR / f"clip_{int(now.timestamp())}_{url_hash}.parquet"
@@ -61,7 +79,10 @@ def clip_url_from_mobile(url: str):
             "drive_path": remote_html,
         }])
         df.to_parquet(pq_path, engine="pyarrow", compression="zstd", index=False)
-        run_cmd(["rclone", "moveto", str(pq_path), f"{RCLONE_REMOTE}/search_index/mobile/{month_str}/{pq_path.name}"])
+        run_cmd(
+            ["rclone", "moveto", str(pq_path), f"{RCLONE_REMOTE}/search_index/mobile/{month_str}/{pq_path.name}"],
+            step_name="rclone (検索用インデックス転送)",
+        )
 
     print(f"[MOBILE CLIP DONE] {title} -> {remote_html}")
 
@@ -87,8 +108,8 @@ def process_mobile_pdf_inbox():
         clean_name = f"{now.strftime('%Y%m%d')}_{file_hash}_{pdf_path.name}"
         remote_pdf = f"{RCLONE_REMOTE}/mobile_clips/member_pdfs/{month_str}/{clean_name}"
 
-        run_cmd(["rclone", "copyto", str(pdf_path), remote_pdf])
-        run_cmd(["rclone", "deletefile", f"{RCLONE_REMOTE}/_mobile_inbox/{pdf_path.name}"])
+        run_cmd(["rclone", "copyto", str(pdf_path), remote_pdf], step_name="rclone (PDF転送)")
+        run_cmd(["rclone", "deletefile", f"{RCLONE_REMOTE}/_mobile_inbox/{pdf_path.name}"], step_name="rclone (受信箱削除)")
 
         records.append({
             "url": f"pdf://{pdf_path.name}",
@@ -103,7 +124,10 @@ def process_mobile_pdf_inbox():
     if records:
         pq_path = WORK_DIR / f"pdf_index_{int(now.timestamp())}.parquet"
         pd.DataFrame(records).to_parquet(pq_path, engine="pyarrow", compression="zstd", index=False)
-        run_cmd(["rclone", "moveto", str(pq_path), f"{RCLONE_REMOTE}/search_index/mobile/{month_str}/{pq_path.name}"])
+        run_cmd(
+            ["rclone", "moveto", str(pq_path), f"{RCLONE_REMOTE}/search_index/mobile/{month_str}/{pq_path.name}"],
+            step_name="rclone (PDFインデックス転送)",
+        )
 
 
 if __name__ == "__main__":
@@ -112,4 +136,3 @@ if __name__ == "__main__":
         clip_url_from_mobile(target_url)
     else:
         process_mobile_pdf_inbox()
-
