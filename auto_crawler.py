@@ -4,6 +4,7 @@ import subprocess
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -26,6 +27,46 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+class FallbackHTMLTextExtractor(HTMLParser):
+    """trafilaturaが空振りした際にHTMLから可視テキストとタイトルを直接抜き出す"""
+
+    def __init__(self):
+        super().__init__()
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg", "head"):
+            self._skip_depth += 1
+        if t == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg", "head") and self._skip_depth > 0:
+            self._skip_depth -= 1
+        if t == "title":
+            self._in_title = False
+
+    def handle_data(self, data):
+        cleaned = data.strip()
+        if not cleaned:
+            return
+        if self._in_title:
+            self.title_parts.append(cleaned)
+        elif self._skip_depth == 0:
+            self.text_parts.append(cleaned)
+
+
+def extract_fallback_text(html_str: str) -> tuple[str, str]:
+    parser = FallbackHTMLTextExtractor()
+    parser.feed(html_str)
+    return " ".join(parser.title_parts).strip(), "\n".join(parser.text_parts).strip()
 
 
 def sanitize_text(text: str) -> str:
@@ -52,10 +93,9 @@ def run_rclone(args: list[str], step_name: str, check: bool = True) -> bool:
     return True
 
 
-def is_captcha_or_block(html_content: str, text: str) -> bool:
+def is_captcha_or_block(raw_lower: str, text: str) -> bool:
     if len(text.strip()) >= 400:
         return False
-    lower_html = html_content.lower()
     markers = (
         "unusual traffic",
         "g-recaptcha",
@@ -66,7 +106,7 @@ def is_captcha_or_block(html_content: str, text: str) -> bool:
         "ロボットではありません",
         "異常なトラフィック",
     )
-    return any(m in lower_html for m in markers)
+    return any(m in raw_lower for m in markers)
 
 
 def load_crawled_history(local_history: Path) -> set[str]:
@@ -93,33 +133,79 @@ def load_sources() -> list[str]:
     return sources
 
 
-def discover_article_urls(source_url: str) -> list[str]:
-    """RSSフィード（またはサイトURLから自動検出したRSS）から最新記事URL一覧を取得"""
+def discover_article_entries(source_url: str) -> list[dict]:
+    """RSSフィードから記事URLとフィード内本文データを取得する"""
     feed_urls = [source_url]
     parsed_feed = feedparser.parse(source_url, agent=USER_AGENT)
 
-    # 直接RSSでなかった場合はサイト内のRSSフィードを自動探索
     if not parsed_feed.entries:
         detected = find_feed_urls(source_url)
         if detected:
             feed_urls = detected[:2]
 
-    discovered = []
+    entries_out = []
     for f_url in feed_urls:
         fp = parsed_feed if f_url == source_url and parsed_feed.entries else feedparser.parse(f_url, agent=USER_AGENT)
         for entry in fp.entries[:20]:
             link = getattr(entry, "link", "").strip()
-            if link.startswith("http"):
-                discovered.append(link)
-    return discovered
+            if not link.startswith("http"):
+                continue
+
+            feed_html = ""
+            if hasattr(entry, "content") and entry.content:
+                feed_html = entry.content[0].get("value", "")
+            if not feed_html:
+                feed_html = getattr(entry, "summary", "") or getattr(entry, "description", "")
+
+            entries_out.append({
+                "url": link,
+                "feed_title": getattr(entry, "title", "").strip(),
+                "feed_html": feed_html,
+                "published": getattr(entry, "published", "") or getattr(entry, "updated", ""),
+            })
+    return entries_out
 
 
-def fetch_html(url: str) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "ja,en;q=0.9"})
+def fetch_html_bytes(url: str) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+        },
+    )
     with urllib.request.urlopen(req, timeout=25) as resp:
-        raw = resp.read()
-        charset = resp.headers.get_content_charset() or "utf-8"
-        return raw.decode(charset, errors="ignore")
+        return resp.read()
+
+
+def extract_from_payload(payload: bytes | str, url: str) -> tuple[str, str, str]:
+    extracted = trafilatura.bare_extraction(
+        payload,
+        url=url,
+        include_links=True,
+        include_tables=True,
+        favor_recall=True,
+        output_format="markdown",
+    )
+    if extracted is None:
+        title, text, pub_date = "", "", ""
+    elif isinstance(extracted, dict):
+        title = extracted.get("title") or ""
+        text = extracted.get("text") or ""
+        pub_date = extracted.get("date") or ""
+    else:
+        title = getattr(extracted, "title", None) or ""
+        text = getattr(extracted, "text", None) or ""
+        pub_date = getattr(extracted, "date", None) or ""
+
+    if not text.strip():
+        html_str = payload.decode("utf-8", errors="ignore") if isinstance(payload, bytes) else payload
+        fb_title, fb_text = extract_fallback_text(html_str)
+        title = title or fb_title
+        text = fb_text
+
+    return sanitize_text(title), sanitize_text(text), sanitize_text(str(pub_date))
 
 
 def run_crawler():
@@ -133,22 +219,23 @@ def run_crawler():
         print("[WARN] sources.txt に有効なURLが登録されていません。")
         return
 
-    candidate_urls: list[str] = []
+    candidates: list[dict] = []
     seen_in_batch: set[str] = set()
 
     for src in sources:
         print(f"[SCAN] 巡回ソース確認中: {src}")
         try:
-            links = discover_article_urls(src)
-            for link in links:
-                if link not in crawled_urls and link not in seen_in_batch:
-                    candidate_urls.append(link)
-                    seen_in_batch.add(link)
+            items = discover_article_entries(src)
+            for item in items:
+                u = item["url"]
+                if u not in crawled_urls and u not in seen_in_batch:
+                    candidates.append(item)
+                    seen_in_batch.add(u)
         except Exception as e:
             print(f"[WARN] ソーススキャン失敗 ({src}): {e}")
 
-    print(f"[INFO] 新着未取得URL: {len(candidate_urls)} 件（今回の上限: {MAX_ARTICLES_PER_RUN} 件）")
-    if not candidate_urls:
+    print(f"[INFO] 新着未取得URL: {len(candidates)} 件（今回の上限: {MAX_ARTICLES_PER_RUN} 件）")
+    if not candidates:
         print("[INFO] 新着記事はありませんでした。")
         return
 
@@ -156,52 +243,63 @@ def run_crawler():
     month_str = now.strftime("%Y-%m")
     records = []
 
-    for target_url in candidate_urls[:MAX_ARTICLES_PER_RUN]:
+    for item in candidates[:MAX_ARTICLES_PER_RUN]:
+        target_url = item["url"]
         time.sleep(REQUEST_DELAY_SEC)
+
+        raw_bytes = b""
+        title, text, pub_date = "", "", ""
+        used_feed_fallback = False
+
+        # 1. 個別ページから直接取得を試行（生バイト列のまま文字コード自動判別）
         try:
-            html_content = fetch_html(target_url)
-            extracted = trafilatura.bare_extraction(
-                html_content,
-                url=target_url,
-                include_links=True,
-                include_tables=True,
-                favor_recall=True,
-                output_format="markdown",
-            )
-            if extracted is None:
-                title, text, pub_date = "", "", ""
-            elif isinstance(extracted, dict):
-                title = extracted.get("title") or ""
-                text = extracted.get("text") or ""
-                pub_date = extracted.get("date") or ""
-            else:
-                title = getattr(extracted, "title", None) or ""
-                text = getattr(extracted, "text", None) or ""
-                pub_date = getattr(extracted, "date", None) or ""
+            raw_bytes = fetch_html_bytes(target_url)
+            title, text, pub_date = extract_from_payload(raw_bytes, target_url)
+        except Exception as e:
+            print(f"[WARN] 直接HTML取得失敗 ({target_url}): {e}")
 
-            title = sanitize_text(title) or "無題の記事"
-            text = sanitize_text(text)
+        raw_lower = raw_bytes.decode("utf-8", errors="ignore").lower() if raw_bytes else ""
+        blocked = is_captcha_or_block(raw_lower, text)
 
-            if is_captcha_or_block(html_content, text):
-                print(f"[SKIP] CAPTCHA/ブロック画面のためスキップ: {target_url}")
-                continue
+        # 2. 直接取得が短すぎる・ブロックされた場合、RSSフィード内本文から救済
+        if (blocked or len(text.strip()) < 100) and item["feed_html"]:
+            f_title, f_text, f_date = extract_from_payload(item["feed_html"], target_url)
+            if len(f_text.strip()) >= 80:
+                title = f_title or item["feed_title"] or title
+                text = f_text
+                pub_date = f_date or item["published"] or pub_date
+                used_feed_fallback = True
+                blocked = False
 
-            if len(text.strip()) < 100:
-                print(f"[SKIP] 本文が短すぎるためスキップ: {target_url}")
-                continue
+        title = sanitize_text(title or item["feed_title"]) or "無題の記事"
+        pub_date = sanitize_text(pub_date or item["published"])
 
+        if blocked:
+            print(f"[SKIP] CAPTCHA/ブロック画面のためスキップ: {target_url}")
+            continue
+
+        if len(text.strip()) < 80:
+            print(f"[SKIP] 本文不足のためスキップ (HTML:{len(raw_bytes)}B, 抽出:{len(text.strip())}文字): {target_url}")
+            continue
+
+        try:
             parsed = urlparse(target_url)
             safe_domain = sanitize_filename(parsed.hostname or "unknown", max_len=40)
             url_hash = hashlib.sha256(target_url.encode("utf-8")).hexdigest()[:12]
             base_stem = f"{now.strftime('%Y%m%d_%H%M%S')}_{safe_domain}_{url_hash}"
 
-            # 1. 生HTML保存
+            # 生HTML保存（フィード救済時はHTMLラッパーで保存）
             local_html = WORK_DIR / f"{base_stem}.html"
-            local_html.write_text(html_content, encoding="utf-8")
+            if raw_bytes and not used_feed_fallback:
+                local_html.write_bytes(raw_bytes)
+            else:
+                wrapped_html = f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{title}</title></head><body><h1>{title}</h1>{item['feed_html']}</body></html>"
+                local_html.write_text(wrapped_html, encoding="utf-8")
+
             remote_html = f"{RCLONE_REMOTE}/auto_crawl/html/{month_str}/{base_stem}.html"
             run_rclone(["moveto", str(local_html), remote_html], f"HTML転送 ({safe_domain})")
 
-            # 2. 読めるMarkdown保存
+            # 読めるMarkdown保存
             local_md = WORK_DIR / f"{base_stem}.md"
             md_body = (
                 f"# {title}\n\n"
@@ -217,17 +315,18 @@ def run_crawler():
                 "url": sanitize_text(target_url),
                 "domain": safe_domain,
                 "title": title,
-                "published_at": sanitize_text(str(pub_date)),
+                "published_at": pub_date,
                 "saved_at": now.isoformat(),
                 "source_type": "auto_crawl",
                 "text": text,
                 "drive_path": remote_html,
             })
             crawled_urls.add(target_url)
-            print(f"[SAVED] {title} ({safe_domain})")
+            mode_tag = "RSS救済" if used_feed_fallback else "直接取得"
+            print(f"[SAVED:{mode_tag}] {title} ({safe_domain} / {len(text)}文字)")
 
         except Exception as e:
-            print(f"[WARN] 記事取得失敗 ({target_url}): {e}")
+            print(f"[WARN] 保存転送エラー ({target_url}): {e}")
 
     if records:
         pq_path = WORK_DIR / f"crawl_{int(now.timestamp())}.parquet"
