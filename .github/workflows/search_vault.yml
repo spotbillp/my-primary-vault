@@ -4,11 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       query:
-        description: '検索キーワード（スペース区切りでAND検索、-単語 で除外）'
-        required: true
+        description: '検索キーワード（空欄なら高評価記事ランキングを表示）'
+        required: false
+        default: ''
+        type: string
+      min_score:
+        description: '最低品質スコア（0〜100点・初期値: 55）'
+        required: false
+        default: '55'
+        type: string
+      sort_by:
+        description: '並び順（score = 評価順 / date = 新着順）'
+        required: false
+        default: 'score'
         type: string
       domain:
-        description: 'サイト絞り込み（任意・例: publickey / reddit / zenn）'
+        description: 'サイト絞り込み（任意・例: publickey / zenn）'
         required: false
         default: ''
         type: string
@@ -39,7 +50,7 @@ jobs:
 
       - name: Install tools
         run: |
-          curl -fsSL -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          curl -fsSL -O [https://downloads.rclone.org/rclone-current-linux-amd64.zip](https://downloads.rclone.org/rclone-current-linux-amd64.zip)
           unzip -q rclone-current-linux-amd64.zip
           sudo cp rclone-*-linux-amd64/rclone /usr/local/bin/
           pip install --quiet pandas pyarrow
@@ -74,6 +85,8 @@ jobs:
       - name: Search Vault Index
         env:
           SEARCH_QUERY: ${{ github.event.inputs.query }}
+          MIN_SCORE: ${{ github.event.inputs.min_score }}
+          SORT_BY: ${{ github.event.inputs.sort_by }}
           DOMAIN_FILTER: ${{ github.event.inputs.domain }}
           MONTH_FILTER: ${{ github.event.inputs.month }}
           MAX_RESULTS: ${{ github.event.inputs.limit }}
