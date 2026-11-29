@@ -19,8 +19,8 @@ HISTORY_REMOTE = f"{RCLONE_REMOTE}/_system/crawled_urls.txt"
 SOURCES_FILE = Path("sources.txt")
 JST = timezone(timedelta(hours=9))
 
-MAX_ARTICLES_PER_RUN = 30
-REQUEST_DELAY_SEC = 2.0
+MAX_ARTICLES_PER_RUN = 150
+REQUEST_DELAY_SEC = 1.5
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
