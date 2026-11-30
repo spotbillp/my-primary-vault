@@ -5,7 +5,6 @@ import subprocess
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -22,7 +21,7 @@ JST = timezone(timedelta(hours=9))
 
 MAX_ARTICLES_PER_RUN = 150
 REQUEST_DELAY_SEC = 1.5
-MIN_QUALITY_SCORE = 35  # この点数未満の広告・低品質記事はDriveに保存しない
+MIN_QUALITY_SCORE = 40  # 40点未満の広告・低品質記事はDriveに保存しない
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -32,52 +31,13 @@ USER_AGENT = (
 
 TRUSTED_DOMAINS = (
     "nhk.or.jp", "bbc.co.uk", "publickey1.jp", "zenn.dev", "qiita.com",
-    "itmedia.co.jp", "impress.co.jp", "wired.jp", "sorae.info",
-    "toyokeizai.net", "diamond.jp", "github.com", "arxiv.org",
+    "wired.jp", "sorae.info", "github.com", "arxiv.org",
 )
 
 LOW_QUALITY_DOMAINS = (
     "livedoor.jp", "livedoor.biz", "hamusoku.com", "alfalfalfa.com",
     "girlschannel.net", "togetter.com", "matome", "2ch", "5ch",
 )
-
-
-class FallbackHTMLTextExtractor(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._skip_depth = 0
-        self._in_title = False
-        self.title_parts: list[str] = []
-        self.text_parts: list[str] = []
-
-    def handle_starttag(self, tag, attrs):
-        t = tag.lower()
-        if t in ("script", "style", "noscript", "svg", "head"):
-            self._skip_depth += 1
-        if t == "title":
-            self._in_title = True
-
-    def handle_endtag(self, tag):
-        t = tag.lower()
-        if t in ("script", "style", "noscript", "svg", "head") and self._skip_depth > 0:
-            self._skip_depth -= 1
-        if t == "title":
-            self._in_title = False
-
-    def handle_data(self, data):
-        cleaned = data.strip()
-        if not cleaned:
-            return
-        if self._in_title:
-            self.title_parts.append(cleaned)
-        elif self._skip_depth == 0:
-            self.text_parts.append(cleaned)
-
-
-def extract_fallback_text(html_str: str) -> tuple[str, str]:
-    parser = FallbackHTMLTextExtractor()
-    parser.feed(html_str)
-    return " ".join(parser.title_parts).strip(), "\n".join(parser.text_parts).strip()
 
 
 def sanitize_text(text: str) -> str:
@@ -119,29 +79,39 @@ def evaluate_article_quality(url: str, title: str, text: str, raw_lower: str) ->
     """記事の広告性・情報密度を100点満点で採点し (スコア, 広告フラグ, 評価メモ) を返す"""
     score = 50
     notes = []
-    title_head = f"{title} {text[:250]}"
+    url_low = url.lower()
+    title_head = f"{title} {text[:300]}"
+    full_check = f"{title}\n{text}"
 
-    # 1. 明示的なPR・広告記事の即判定
-    pr_patterns = (
+    # 1. PR・ステマ規制表記・セール連載枠の即除外（0点）
+    pr_or_sale_patterns = (
         r"【\s*PR\s*】", r"\[\s*PR\s*\]", r"［\s*PR\s*］", r"^PR[:：\s]",
         r"Sponsored", r"タイアップ記事", r"記事広告", r"提供[:：]",
+        r"プロモーションを含みます", r"広告を含みます",
+        r"売上の一部が.*還元", r"アソシエイト・プログラム",
+        r"お買い得情報", r"ブラックフライデー", r"プライムデー", r"スマイルSALE",
+        r"\d{1,3}[％%]OFF", r"[\d,]+円OFF", r"実質半額", r"セール情報",
     )
-    if any(re.search(p, title_head, re.IGNORECASE) for p in pr_patterns):
-        return 0, True, "PR・広告記事判定"
+    if any(re.search(p, full_check, re.IGNORECASE) for p in pr_or_sale_patterns):
+        return 0, True, "PR・セール・アフィリエイト記事判定"
 
-    # 2. アフィリエイト・セールス誘導の減点
+    if any(slug in url_low for slug in ("/goodbuy/", "/sale/", "/deal/", "/pr/", "/ad/")):
+        return 0, True, "セール・広告専用URL枠"
+
+    # 2. HTML全体＋本文内のアフィリエイト・通販誘導の強い減点
     ad_signals = (
-        "amzn.to", "amazon.co.jp/dp", "tag=", "a8.net", "valuecommerce",
-        "rakuten.co.jp", "今すぐ購入", "キャンペーン実施中", "期間限定セール",
+        "amzn.to", "amazon.co.jp/dp", "amazon.co.jp/gp", "tag=",
+        "a8.net", "valuecommerce", "rakuten.co.jp", "afl.rakuten",
+        "今すぐ購入", "キャンペーン実施中", "期間限定セール",
         "クーポンコード", "公式サイトはこちら", "無料で試す", "資料請求はこちら",
-        "最安値で購入", "アフィリエイト", "広告を含みます",
+        "最安値で購入", "売れ筋ランキング", "販売中です",
     )
-    combined_low = f"{text.lower()}\n{raw_lower[:15000]}"
+    combined_low = f"{text.lower()}\n{raw_lower}"
     ad_hits = sum(1 for sig in ad_signals if sig in combined_low)
     if ad_hits > 0:
-        penalty = min(45, ad_hits * 15)
+        penalty = min(60, ad_hits * 15)
         score -= penalty
-        notes.append(f"販促・アフィ要素({ad_hits}件:-{penalty})")
+        notes.append(f"販促・通販要素({ad_hits}件:-{penalty})")
 
     # 3. 釣り見出し・まとめサイト減点
     clickbait_patterns = (r"【悲報】", r"【朗報】", r"【衝撃】", r"【閲覧注意】", r"ｗｗｗ", r"！！+")
@@ -154,20 +124,20 @@ def evaluate_article_quality(url: str, title: str, text: str, raw_lower: str) ->
         score -= 20
         notes.append("まとめ・雑談系(-20)")
 
-    # 4. リンク過多（中身のないリンク集）の減点
-    url_count = len(re.findall(r"https?://", text))
-    if len(text) > 0 and (url_count * 40) / len(text) > 0.35:
-        score -= 20
-        notes.append("リンク過多(-20)")
+    # 4. 価格表記（〇〇円）が多すぎる記事はカタログ・宣伝扱いで減点
+    price_hits = len(re.findall(r"[\d,]{3,}円", text))
+    if price_hits >= 5:
+        score -= 25
+        notes.append(f"価格羅列({price_hits}件:-25)")
 
-    # 5. 一次情報・データ・技術密度の加点
-    data_hits = len(re.findall(r"\d+(?:\.\d+)?\s*(?:%|％|億円|万円|万人|GB|TB|ms|倍|件|社|人)", text))
-    if data_hits >= 8:
+    # 5. 一次情報・統計・技術密度の加点（価格や容量の単なる羅列は除外）
+    stat_hits = len(re.findall(r"\d+(?:\.\d+)?\s*(?:%|％|億円|万円|万人|倍|件|社|人|論文|研究)", text))
+    if stat_hits >= 8 and price_hits < 3:
         score += 15
-        notes.append("数値データ豊富(+15)")
-    elif data_hits >= 3:
+        notes.append("統計データ豊富(+15)")
+    elif stat_hits >= 3 and price_hits < 3:
         score += 8
-        notes.append("数値データあり(+8)")
+        notes.append("統計データあり(+8)")
 
     if "```" in text or "引用" in text or "参考文献" in text or "出典" in text:
         score += 10
@@ -177,15 +147,15 @@ def evaluate_article_quality(url: str, title: str, text: str, raw_lower: str) ->
         score += 15
         notes.append("信頼ドメイン(+15)")
 
-    # 6. 文章量の評価
+    # 6. 純粋本文の文章量評価
     char_len = len(text.strip())
-    if char_len >= 2500:
-        score += 15
-        notes.append("詳細長文(+15)")
-    elif char_len >= 1000:
-        score += 8
-        notes.append("標準記事(+8)")
-    elif char_len < 300:
+    if char_len >= 2000:
+        score += 12
+        notes.append("詳細解説(+12)")
+    elif char_len >= 800:
+        score += 6
+        notes.append("標準記事(+6)")
+    elif char_len < 250:
         score -= 15
         notes.append("短文(-15)")
 
@@ -263,18 +233,20 @@ def fetch_html_bytes(url: str) -> bytes:
         return resp.read()
 
 
-def extract_from_payload(payload: bytes | str, url: str) -> tuple[str, str, str]:
+def extract_clean_article(payload: bytes | str, url: str) -> tuple[str, str, str]:
+    """メニュー・ランキング・フッターを除外し、純粋な記事本文だけを厳格に抽出する"""
     extracted = trafilatura.bare_extraction(
         payload,
         url=url,
-        include_links=True,
+        include_links=False,
         include_tables=True,
-        favor_recall=True,
+        include_comments=False,
+        favor_precision=True,
         output_format="markdown",
     )
     if extracted is None:
-        title, text, pub_date = "", "", ""
-    elif isinstance(extracted, dict):
+        return "", "", ""
+    if isinstance(extracted, dict):
         title = extracted.get("title") or ""
         text = extracted.get("text") or ""
         pub_date = extracted.get("date") or ""
@@ -282,12 +254,6 @@ def extract_from_payload(payload: bytes | str, url: str) -> tuple[str, str, str]
         title = getattr(extracted, "title", None) or ""
         text = getattr(extracted, "text", None) or ""
         pub_date = getattr(extracted, "date", None) or ""
-
-    if not text.strip():
-        html_str = payload.decode("utf-8", errors="ignore") if isinstance(payload, bytes) else payload
-        fb_title, fb_text = extract_fallback_text(html_str)
-        title = title or fb_title
-        text = fb_text
 
     return sanitize_text(title), sanitize_text(text), sanitize_text(str(pub_date))
 
@@ -336,7 +302,7 @@ def run_crawler():
 
         try:
             raw_bytes = fetch_html_bytes(target_url)
-            title, text, pub_date = extract_from_payload(raw_bytes, target_url)
+            title, text, pub_date = extract_clean_article(raw_bytes, target_url)
         except Exception:
             pass
 
@@ -344,7 +310,7 @@ def run_crawler():
         blocked = is_captcha_or_block(raw_lower, text)
 
         if (blocked or len(text.strip()) < 100) and item["feed_html"]:
-            f_title, f_text, f_date = extract_from_payload(item["feed_html"], target_url)
+            f_title, f_text, f_date = extract_clean_article(item["feed_html"], target_url)
             if len(f_text.strip()) >= 80:
                 title = f_title or item["feed_title"] or title
                 text = f_text
@@ -355,10 +321,9 @@ def run_crawler():
         title = sanitize_text(title or item["feed_title"]) or "無題の記事"
         pub_date = sanitize_text(pub_date or item["published"])
 
-        if blocked or len(text.strip()) < 80:
+        if blocked or len(text.strip()) < 100:
             continue
 
-        # 品質・広告評価を実行
         q_score, is_ad, eval_notes = evaluate_article_quality(target_url, title, text, raw_lower)
         if is_ad or q_score < MIN_QUALITY_SCORE:
             crawled_urls.add(target_url)
@@ -406,7 +371,7 @@ def run_crawler():
                 "drive_path": remote_html,
             })
             crawled_urls.add(target_url)
-            print(f"[SAVED:{q_score}点] {title} ({safe_domain})")
+            print(f"[SAVED:{q_score}点] {title} ({safe_domain} / {len(text)}文字)")
 
         except Exception as e:
             print(f"[WARN] 保存転送エラー ({target_url}): {e}")
