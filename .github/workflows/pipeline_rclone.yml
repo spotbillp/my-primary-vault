@@ -31,21 +31,22 @@ jobs:
 
       - name: Configure rclone
         env:
-          RCLONE_CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
-          RCLONE_CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
-          RCLONE_TOKEN: ${{ secrets.RCLONE_TOKEN }}
+          CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
+          TOKEN_JSON: ${{ secrets.RCLONE_TOKEN }}
         run: |
           python - << 'EOF'
           import json, os
           from pathlib import Path
 
-          cid = os.environ["RCLONE_CLIENT_ID"].replace("\r", "").replace("\n", "").strip()
-          csec = os.environ["RCLONE_CLIENT_SECRET"].replace("\r", "").replace("\n", "").strip()
-          raw_token = os.environ["RCLONE_TOKEN"].strip()
-          try:
-              token = json.dumps(json.loads(raw_token), separators=(",", ":"))
-          except Exception:
-              token = " ".join(raw_token.splitlines()).strip()
+          cid = os.environ["CLIENT_ID"].strip().replace("\n", "").replace("\r", "")
+          csec = os.environ["CLIENT_SECRET"].strip().replace("\n", "").replace("\r", "")
+          tok_data = json.loads(os.environ["TOKEN_JSON"].strip())
+          if "refresh_token" not in tok_data:
+              raise ValueError("RCLONE_TOKEN に refresh_token が含まれていません。")
+          tok_data.pop("expires_in", None)
+          tok_data["expiry"] = "2000-01-01T00:00:00Z"
+          tok_clean = json.dumps(tok_data, separators=(",", ":"))
 
           cfg = Path.home() / ".config" / "rclone" / "rclone.conf"
           cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -55,7 +56,7 @@ jobs:
               f"client_id = {cid}\n"
               f"client_secret = {csec}\n"
               "scope = drive\n"
-              f"token = {token}\n",
+              f"token = {tok_clean}\n",
               encoding="utf-8",
           )
           os.chmod(cfg, 0o600)
