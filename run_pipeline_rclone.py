@@ -1,4 +1,4 @@
-"""rclone 完結型データ収集・SQLite統合スクリプト（RSS / Atom / RDF / JSON API / HTML定点監視対応）。"""
+"""rclone 完結型データ収集・SQLite統合スクリプト（RSS / Atom / YouTube概要欄 / RDF / JSON API / HTML定点監視対応）。"""
 
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -26,7 +26,7 @@ LOGS_CSV = CONFIG_DIR / "run_logs.csv"
 SQLITE_PATH = DB_DIR / "app.sqlite"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; WorkSpaceRcloneCrawler/2.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; WorkSpaceRcloneCrawler/2.1)",
     "Accept-Language": "ja,en;q=0.9",
 }
 
@@ -80,6 +80,17 @@ def strip_html(raw: str) -> tuple[str, str]:
     return title, text
 
 
+def parse_xml_safe(resp: requests.Response) -> ET.Element:
+    """Shift_JIS / EUC-JP 等の日本語XMLも安全にパースする。"""
+    try:
+        return ET.fromstring(resp.content)
+    except (ET.ParseError, ValueError):
+        enc = resp.apparent_encoding or "cp932"
+        text = resp.content.decode(enc, errors="replace")
+        text = re.sub(r'(<\?xml[^>]*encoding=["\'])[^"\']+(["\'])', r"\1utf-8\2", text, count=1)
+        return ET.fromstring(text.encode("utf-8"))
+
+
 def make_row(
     target: dict[str, str],
     title: str,
@@ -96,7 +107,7 @@ def make_row(
         "title": title.strip(),
         "url": url.strip(),
         "published": published.strip(),
-        "summary": summary.strip()[:500],
+        "summary": summary.strip()[:2000],
         "content_hash": content_hash.strip(),
         "crawled_at": now_jst_str(),
     }
@@ -137,7 +148,7 @@ def append_log(runner: str, job_name: str, status: str, records_added: int, outp
 def fetch_feed_items(target: dict[str, str], limit: int = 50) -> list[dict[str, Any]]:
     resp = requests.get(target["url"].strip(), timeout=25, headers=HEADERS)
     resp.raise_for_status()
-    root = ET.fromstring(resp.content)
+    root = parse_xml_safe(resp)
 
     rows: list[dict[str, Any]] = []
     # 1. RSS 2.0
@@ -170,16 +181,23 @@ def fetch_feed_items(target: dict[str, str], limit: int = 50) -> list[dict[str, 
     if rows:
         return rows
 
-    # 3. Atom
-    atom_ns = {"atom": "http://www.w3.org/2005/Atom"}
+    # 3. Atom（YouTube概要欄 <media:description> 対応）
+    atom_ns = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "media": "http://search.yahoo.com/mrss/",
+    }
     for elem in root.findall(".//atom:entry", atom_ns)[:limit]:
         link_el = elem.find("atom:link", atom_ns)
         link = link_el.attrib.get("href", "") if link_el is not None else ""
-        _, desc = strip_html(
-            elem.findtext("atom:summary", default="", namespaces=atom_ns)
-            or elem.findtext("atom:content", default="", namespaces=atom_ns)
-            or ""
-        )
+        media_desc = elem.findtext("media:group/media:description", default="", namespaces=atom_ns) or ""
+        if media_desc:
+            desc = media_desc.strip()
+        else:
+            _, desc = strip_html(
+                elem.findtext("atom:summary", default="", namespaces=atom_ns)
+                or elem.findtext("atom:content", default="", namespaces=atom_ns)
+                or ""
+            )
         rows.append(make_row(
             target,
             title=elem.findtext("atom:title", default="", namespaces=atom_ns) or "",
@@ -255,7 +273,7 @@ def fetch_html_snapshot(target: dict[str, str]) -> list[dict[str, Any]]:
             title=display_title,
             url=target["url"].strip(),
             published=now_jst_str(),
-            summary=plain_text[:500],
+            summary=plain_text[:2000],
             content_hash=content_hash,
         )
     ]
