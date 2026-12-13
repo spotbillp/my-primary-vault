@@ -14,14 +14,18 @@ jobs:
   run-pipeline:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install Python packages
-        run: pip install pandas pyarrow requests
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Install rclone
         run: |
@@ -30,52 +34,51 @@ jobs:
           sudo mv rclone-*-linux-amd64/rclone /usr/local/bin/
           rm -rf rclone-current-linux-amd64.zip rclone-*-linux-amd64
 
-      - name: Configure rclone
+      - name: Configure rclone from existing secrets
         env:
-          CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
-          CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
-          TOKEN_JSON: ${{ secrets.RCLONE_TOKEN }}
+          RCLONE_CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
+          RCLONE_CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
+          RCLONE_TOKEN: ${{ secrets.RCLONE_TOKEN }}
         run: |
           python - << 'EOF'
           import json, os
           from pathlib import Path
 
-          cid = os.environ["CLIENT_ID"].strip().replace("\n", "").replace("\r", "")
-          csec = os.environ["CLIENT_SECRET"].strip().replace("\n", "").replace("\r", "")
-          tok_data = json.loads(os.environ["TOKEN_JSON"].strip())
-          if "refresh_token" not in tok_data:
-              raise ValueError("RCLONE_TOKEN に refresh_token が含まれていません。")
+          tok_raw = os.environ["RCLONE_TOKEN"].strip()
+          tok_data = json.loads(tok_raw)
           tok_data.pop("expires_in", None)
           tok_data["expiry"] = "2000-01-01T00:00:00Z"
-          tok_clean = json.dumps(tok_data, separators=(",", ":"))
+          tok_compact = json.dumps(tok_data, separators=(",", ":"))
 
-          cfg = Path.home() / ".config" / "rclone" / "rclone.conf"
-          cfg.parent.mkdir(parents=True, exist_ok=True)
-          cfg.write_text(
+          conf_dir = Path.home() / ".config" / "rclone"
+          conf_dir.mkdir(parents=True, exist_ok=True)
+          conf_path = conf_dir / "rclone.conf"
+          conf_path.write_text(
               "[gdrive]\n"
               "type = drive\n"
-              f"client_id = {cid}\n"
-              f"client_secret = {csec}\n"
               "scope = drive\n"
-              f"token = {tok_clean}\n",
+              f"client_id = {os.environ['RCLONE_CLIENT_ID'].strip()}\n"
+              f"client_secret = {os.environ['RCLONE_CLIENT_SECRET'].strip()}\n"
+              f"token = {tok_compact}\n",
               encoding="utf-8",
           )
-          os.chmod(cfg, 0o600)
+          conf_path.chmod(0o600)
           EOF
 
-      - name: Pull from Work space
+      - name: Pull existing config and parquet files from Work space
         run: |
           mkdir -p ./work/_config ./work/raw_parquet ./work/db
           rclone copy "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/_config" ./work/_config || true
           rclone copy "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/raw_parquet" ./work/raw_parquet || true
 
-      - name: Run pipeline
+      - name: Run Python pipeline
         env:
           WORK_DIR: "./work"
-          RUNNER_NAME: "GitHub Actions"
+          RUNNER_NAME: "GitHub Actions ${{ github.run_number }}"
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
         run: python run_pipeline_rclone.py
 
-      - name: Push to Work space
+      - name: Push updated files back to Work space
         run: |
           rclone copy ./work/_config "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/_config"
           rclone copy ./work/raw_parquet "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/raw_parquet"
