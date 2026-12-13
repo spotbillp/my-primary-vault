@@ -36,17 +36,26 @@ jobs:
           RCLONE_TOKEN: ${{ secrets.RCLONE_TOKEN }}
         run: |
           python - << 'EOF'
-          import os
+          import json, os
           from pathlib import Path
+
+          cid = os.environ["RCLONE_CLIENT_ID"].replace("\r", "").replace("\n", "").strip()
+          csec = os.environ["RCLONE_CLIENT_SECRET"].replace("\r", "").replace("\n", "").strip()
+          raw_token = os.environ["RCLONE_TOKEN"].strip()
+          try:
+              token = json.dumps(json.loads(raw_token), separators=(",", ":"))
+          except Exception:
+              token = " ".join(raw_token.splitlines()).strip()
+
           cfg = Path.home() / ".config" / "rclone" / "rclone.conf"
           cfg.parent.mkdir(parents=True, exist_ok=True)
           cfg.write_text(
               "[gdrive]\n"
               "type = drive\n"
-              f"client_id = {os.environ['RCLONE_CLIENT_ID'].strip()}\n"
-              f"client_secret = {os.environ['RCLONE_CLIENT_SECRET'].strip()}\n"
+              f"client_id = {cid}\n"
+              f"client_secret = {csec}\n"
               "scope = drive\n"
-              f"token = {os.environ['RCLONE_TOKEN'].strip()}\n",
+              f"token = {token}\n",
               encoding="utf-8",
           )
           os.chmod(cfg, 0o600)
