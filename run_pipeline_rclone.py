@@ -1,4 +1,4 @@
-"""rclone 完結型データ収集・SQLite統合スクリプト（RSS / Atom / YouTube概要欄・再生数 / RDF / JSON API / HTML定点監視対応）。"""
+"""rclone 完結型データ収集・SQLite統合スクリプト（RSS / Atom / YouTube Data API v3 / RDF / JSON API / HTML定点監視対応）。"""
 
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -26,7 +26,7 @@ LOGS_CSV = CONFIG_DIR / "run_logs.csv"
 SQLITE_PATH = DB_DIR / "app.sqlite"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; WorkSpaceRcloneCrawler/2.2)",
+    "User-Agent": "Mozilla/5.0 (compatible; WorkSpaceRcloneCrawler/2.3)",
     "Accept-Language": "ja,en;q=0.9",
 }
 
@@ -100,10 +100,12 @@ def make_row(
     content_hash: str = "",
     views: int = 0,
     likes: int = 0,
+    comments: int = 0,
+    source_name_override: str = "",
 ) -> dict[str, Any]:
     return {
         "target_id": target.get("target_id", ""),
-        "source_name": target.get("name", ""),
+        "source_name": source_name_override or target.get("name", ""),
         "source_type": target.get("source_type", "").strip().lower(),
         "category": target.get("category", ""),
         "title": title.strip(),
@@ -113,6 +115,7 @@ def make_row(
         "content_hash": content_hash.strip(),
         "views": views,
         "likes": likes,
+        "comments": comments,
         "crawled_at": now_jst_str(),
     }
 
@@ -222,6 +225,39 @@ def fetch_feed_items(target: dict[str, str], limit: int = 50) -> list[dict[str, 
     return rows
 
 
+def fetch_yt_trending_items(target: dict[str, str]) -> list[dict[str, Any]]:
+    """YouTube Data API v3 で日本の公式人気動画（mostPopular）を取得する。"""
+    api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if not api_key:
+        print("[SKIP] YOUTUBE_API_KEY 未設定のため YouTube人気急上昇Top50 をスキップしました")
+        return []
+
+    resp = requests.get(target["url"].strip(), params={"key": api_key}, timeout=25, headers=HEADERS)
+    resp.raise_for_status()
+    data = resp.json()
+
+    rows: list[dict[str, Any]] = []
+    for item in data.get("items", []):
+        vid = item.get("id", "")
+        snippet = item.get("snippet", {})
+        stats = item.get("statistics", {})
+        channel = snippet.get("channelTitle", "")
+        desc = snippet.get("description", "")
+        summary = f"[{channel}] {desc}" if channel else desc
+        rows.append(make_row(
+            target,
+            title=snippet.get("title", ""),
+            url=f"https://www.youtube.com/watch?v={vid}" if vid else "",
+            published=snippet.get("publishedAt", ""),
+            summary=summary,
+            views=int(stats.get("viewCount", 0) or 0),
+            likes=int(stats.get("likeCount", 0) or 0),
+            comments=int(stats.get("commentCount", 0) or 0),
+            source_name_override=f"YT急上昇:{channel}" if channel else target.get("name", ""),
+        ))
+    return rows
+
+
 def fetch_hn_api_items(target: dict[str, str], limit: int = 30) -> list[dict[str, Any]]:
     resp = requests.get(target["url"].strip(), timeout=20, headers=HEADERS)
     resp.raise_for_status()
@@ -245,7 +281,7 @@ def fetch_hn_api_items(target: dict[str, str], limit: int = 30) -> list[dict[str
             score = int(item.get("score", 0) or 0)
             comments = int(item.get("descendants", 0) or 0)
             summary = f"score: {score} | comments: {comments} | by: {item.get('by', '')}"
-            rows.append(make_row(target, title=item["title"], url=url, published=pub, summary=summary, likes=score))
+            rows.append(make_row(target, title=item["title"], url=url, published=pub, summary=summary, likes=score, comments=comments))
     return rows
 
 
@@ -295,6 +331,8 @@ def fetch_target(target: dict[str, str]) -> list[dict[str, Any]]:
     stype = target.get("source_type", "").strip().lower()
     if stype in ("rss", "atom", "rdf"):
         return fetch_feed_items(target)
+    if stype == "yt_trending":
+        return fetch_yt_trending_items(target)
     if stype == "hn_api":
         return fetch_hn_api_items(target)
     if stype == "json":
@@ -315,7 +353,7 @@ def rebuild_sqlite() -> int:
         if col not in merged.columns:
             merged[col] = ""
         merged[col] = merged[col].fillna("")
-    for col in ("views", "likes"):
+    for col in ("views", "likes", "comments"):
         if col not in merged.columns:
             merged[col] = 0
         merged[col] = merged[col].fillna(0).astype(int)
