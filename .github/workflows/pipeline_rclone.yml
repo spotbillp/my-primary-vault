@@ -2,7 +2,8 @@ name: Work space Pipeline (rclone)
 
 on:
   schedule:
-    - cron: "0 21 * * *"
+    # 毎日 01:05 JST（UTC 16:05）に自動実行
+    - cron: "5 16 * * *"
   workflow_dispatch:
 
 env:
