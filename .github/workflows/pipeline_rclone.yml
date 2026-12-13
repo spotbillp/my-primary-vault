@@ -1,0 +1,73 @@
+name: Work space Pipeline (rclone)
+
+on:
+  schedule:
+    - cron: "0 21 * * *"
+  workflow_dispatch:
+
+env:
+  RCLONE_REMOTE: "gdrive"
+  DRIVE_BASE_DIR: "Work space"
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python packages
+        run: pip install pandas pyarrow requests
+
+      - name: Install rclone
+        run: |
+          curl -fsSL -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          unzip -q rclone-current-linux-amd64.zip
+          sudo mv rclone-*-linux-amd64/rclone /usr/local/bin/
+          rm -rf rclone-current-linux-amd64.zip rclone-*-linux-amd64
+
+      - name: Configure rclone
+        env:
+          RCLONE_CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
+          RCLONE_CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
+          RCLONE_TOKEN: ${{ secrets.RCLONE_TOKEN }}
+        run: |
+          python - << 'EOF'
+          import os
+          from pathlib import Path
+          cfg = Path.home() / ".config" / "rclone" / "rclone.conf"
+          cfg.parent.mkdir(parents=True, exist_ok=True)
+          cfg.write_text(
+              "[gdrive]\n"
+              "type = drive\n"
+              f"client_id = {os.environ['RCLONE_CLIENT_ID'].strip()}\n"
+              f"client_secret = {os.environ['RCLONE_CLIENT_SECRET'].strip()}\n"
+              "scope = drive\n"
+              f"token = {os.environ['RCLONE_TOKEN'].strip()}\n",
+              encoding="utf-8",
+          )
+          os.chmod(cfg, 0o600)
+          EOF
+
+      - name: Pull from Work space
+        run: |
+          mkdir -p ./work/_config ./work/raw_parquet ./work/db
+          rclone copy "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/_config" ./work/_config || true
+          rclone copy "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/raw_parquet" ./work/raw_parquet || true
+
+      - name: Run pipeline
+        env:
+          WORK_DIR: "./work"
+          RUNNER_NAME: "GitHub Actions"
+        run: python run_pipeline_rclone.py
+
+      - name: Push to Work space
+        run: |
+          rclone copy ./work/_config "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/_config"
+          rclone copy ./work/raw_parquet "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/raw_parquet"
+          if [ -f ./work/db/app.sqlite ]; then
+            rclone copy ./work/db/app.sqlite "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/db"
+          fi
