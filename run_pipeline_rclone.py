@@ -1,4 +1,4 @@
-"""rclone 完結型データ収集・SQLite統合スクリプト（RSS / Atom / YouTube概要欄 / RDF / JSON API / HTML定点監視対応）。"""
+"""rclone 完結型データ収集・SQLite統合スクリプト（RSS / Atom / YouTube概要欄・再生数 / RDF / JSON API / HTML定点監視対応）。"""
 
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -26,7 +26,7 @@ LOGS_CSV = CONFIG_DIR / "run_logs.csv"
 SQLITE_PATH = DB_DIR / "app.sqlite"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; WorkSpaceRcloneCrawler/2.1)",
+    "User-Agent": "Mozilla/5.0 (compatible; WorkSpaceRcloneCrawler/2.2)",
     "Accept-Language": "ja,en;q=0.9",
 }
 
@@ -98,6 +98,8 @@ def make_row(
     published: str = "",
     summary: str = "",
     content_hash: str = "",
+    views: int = 0,
+    likes: int = 0,
 ) -> dict[str, Any]:
     return {
         "target_id": target.get("target_id", ""),
@@ -109,6 +111,8 @@ def make_row(
         "published": published.strip(),
         "summary": summary.strip()[:2000],
         "content_hash": content_hash.strip(),
+        "views": views,
+        "likes": likes,
         "crawled_at": now_jst_str(),
     }
 
@@ -181,7 +185,7 @@ def fetch_feed_items(target: dict[str, str], limit: int = 50) -> list[dict[str, 
     if rows:
         return rows
 
-    # 3. Atom（YouTube概要欄 <media:description> 対応）
+    # 3. Atom（YouTube概要欄・再生数・高評価数対応）
     atom_ns = {
         "atom": "http://www.w3.org/2005/Atom",
         "media": "http://search.yahoo.com/mrss/",
@@ -198,6 +202,10 @@ def fetch_feed_items(target: dict[str, str], limit: int = 50) -> list[dict[str, 
                 or elem.findtext("atom:content", default="", namespaces=atom_ns)
                 or ""
             )
+        stat_el = elem.find("media:group/media:community/media:statistics", atom_ns)
+        rate_el = elem.find("media:group/media:community/media:starRating", atom_ns)
+        views = int(stat_el.attrib.get("views", 0)) if stat_el is not None else 0
+        likes = int(rate_el.attrib.get("count", 0)) if rate_el is not None else 0
         rows.append(make_row(
             target,
             title=elem.findtext("atom:title", default="", namespaces=atom_ns) or "",
@@ -208,6 +216,8 @@ def fetch_feed_items(target: dict[str, str], limit: int = 50) -> list[dict[str, 
                 or ""
             ),
             summary=desc,
+            views=views,
+            likes=likes,
         ))
     return rows
 
@@ -232,8 +242,10 @@ def fetch_hn_api_items(target: dict[str, str], limit: int = 30) -> list[dict[str
             url = item.get("url") or f"https://news.ycombinator.com/item?id={item_id}"
             ts = item.get("time")
             pub = datetime.fromtimestamp(ts, tz=JST).strftime("%Y-%m-%d %H:%M:%S") if ts else ""
-            summary = f"score: {item.get('score', 0)} | comments: {item.get('descendants', 0)} | by: {item.get('by', '')}"
-            rows.append(make_row(target, title=item["title"], url=url, published=pub, summary=summary))
+            score = int(item.get("score", 0) or 0)
+            comments = int(item.get("descendants", 0) or 0)
+            summary = f"score: {score} | comments: {comments} | by: {item.get('by', '')}"
+            rows.append(make_row(target, title=item["title"], url=url, published=pub, summary=summary, likes=score))
     return rows
 
 
@@ -303,6 +315,10 @@ def rebuild_sqlite() -> int:
         if col not in merged.columns:
             merged[col] = ""
         merged[col] = merged[col].fillna("")
+    for col in ("views", "likes"):
+        if col not in merged.columns:
+            merged[col] = 0
+        merged[col] = merged[col].fillna(0).astype(int)
 
     if "url" in merged.columns:
         merged = merged.drop_duplicates(subset=["url", "content_hash"], keep="last")
