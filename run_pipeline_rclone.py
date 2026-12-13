@@ -1,9 +1,16 @@
+"""rclone 完結型データ収集・SQLite統合スクリプト（RSS / Atom / RDF / JSON API / HTML定点監視対応）。"""
+
+from concurrent.futures import ThreadPoolExecutor
 import csv
+import hashlib
+from html.parser import HTMLParser
 import os
+import re
 import sqlite3
-import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
+import xml.etree.ElementTree as ET
 
 import pandas as pd
 import requests
@@ -13,127 +20,341 @@ WORK_DIR = Path(os.environ.get("WORK_DIR", "./work"))
 CONFIG_DIR = WORK_DIR / "_config"
 RAW_DIR = WORK_DIR / "raw_parquet"
 DB_DIR = WORK_DIR / "db"
+
 TARGETS_CSV = CONFIG_DIR / "crawl_targets.csv"
 LOGS_CSV = CONFIG_DIR / "run_logs.csv"
 SQLITE_PATH = DB_DIR / "app.sqlite"
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; WorkSpaceRcloneCrawler/2.0)",
+    "Accept-Language": "ja,en;q=0.9",
+}
 
-def now_jst():
+
+def now_jst() -> datetime:
     return datetime.now(JST)
 
 
-def now_jst_str():
+def now_jst_str() -> str:
     return now_jst().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def ensure_dirs():
-    for d in (CONFIG_DIR, RAW_DIR, DB_DIR):
-        d.mkdir(parents=True, exist_ok=True)
+class _TextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip = False
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript"):
+            self._skip = True
+        elif t == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript"):
+            self._skip = False
+        elif t == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip:
+            return
+        cleaned = data.strip()
+        if not cleaned:
+            return
+        if self._in_title:
+            self.title_parts.append(cleaned)
+        self.text_parts.append(cleaned)
+
+
+def strip_html(raw: str) -> tuple[str, str]:
+    parser = _TextExtractor()
+    parser.feed(raw)
+    title = re.sub(r"\s+", " ", " ".join(parser.title_parts)).strip()
+    text = re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip()
+    return title, text
+
+
+def make_row(
+    target: dict[str, str],
+    title: str,
+    url: str,
+    published: str = "",
+    summary: str = "",
+    content_hash: str = "",
+) -> dict[str, Any]:
+    return {
+        "target_id": target.get("target_id", ""),
+        "source_name": target.get("name", ""),
+        "source_type": target.get("source_type", "").strip().lower(),
+        "category": target.get("category", ""),
+        "title": title.strip(),
+        "url": url.strip(),
+        "published": published.strip(),
+        "summary": summary.strip()[:500],
+        "content_hash": content_hash.strip(),
+        "crawled_at": now_jst_str(),
+    }
+
+
+def ensure_dirs_and_templates() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+
     if not TARGETS_CSV.exists():
         with TARGETS_CSV.open("w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f)
-            w.writerow(["target_id", "name", "source_type", "url", "category", "enabled", "notes"])
-            w.writerow([
-                "CT-SAMPLE-01",
-                "【サンプル】ニュースRSS",
-                "rss",
-                "https://example.com/rss.xml",
-                "news",
-                "FALSE",
-                "URLを書き換えてenabledをTRUEにしてください",
-            ])
+            writer = csv.writer(f)
+            writer.writerow(["target_id", "name", "source_type", "url", "category", "enabled", "notes"])
+
     if not LOGS_CSV.exists():
         with LOGS_CSV.open("w", newline="", encoding="utf-8-sig") as f:
-            csv.writer(f).writerow([
-                "run_id", "timestamp", "runner", "job_name",
-                "status", "records_added", "output_file", "message",
-            ])
+            writer = csv.writer(f)
+            writer.writerow(["run_id", "timestamp", "runner", "job_name", "status", "records_added", "output_file", "message"])
 
 
-def append_log(runner, job, status, cnt, out, msg):
+def load_active_targets() -> list[dict[str, str]]:
+    targets: list[dict[str, str]] = []
+    with TARGETS_CSV.open("r", newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            if str(row.get("enabled", "")).strip().upper() == "TRUE" and row.get("url"):
+                targets.append(row)
+    return targets
+
+
+def append_log(runner: str, job_name: str, status: str, records_added: int, output_file: str, message: str) -> None:
+    run_id = f"RUN-{now_jst().strftime('%Y%m%d-%H%M%S')}"
     with LOGS_CSV.open("a", newline="", encoding="utf-8-sig") as f:
-        csv.writer(f).writerow([
-            f"RUN-{now_jst().strftime('%Y%m%d-%H%M%S')}",
-            now_jst_str(), runner, job, status, cnt, out, msg,
-        ])
+        writer = csv.writer(f)
+        writer.writerow([run_id, now_jst_str(), runner, job_name, status, records_added, output_file, message])
 
 
-def fetch_rss(t, limit=20):
-    r = requests.get(t["url"].strip(), timeout=20, headers={"User-Agent": "WorkSpaceRcloneCrawler/1.0"})
-    r.raise_for_status()
-    root = ET.fromstring(r.content)
-    rows = [
-        {
-            "target_id": t.get("target_id", ""),
-            "source_name": t.get("name", ""),
-            "category": t.get("category", ""),
-            "title": (e.findtext("title") or "").strip(),
-            "url": (e.findtext("link") or "").strip(),
-            "published": (e.findtext("pubDate") or "").strip(),
-            "crawled_at": now_jst_str(),
-        }
-        for e in root.findall(".//item")[:limit]
-    ]
-    if not rows:
-        ns = {"atom": "http://www.w3.org/2005/Atom"}
-        for e in root.findall(".//atom:entry", ns)[:limit]:
-            lk = e.find("atom:link", ns)
-            rows.append({
-                "target_id": t.get("target_id", ""),
-                "source_name": t.get("name", ""),
-                "category": t.get("category", ""),
-                "title": (e.findtext("atom:title", default="", namespaces=ns) or "").strip(),
-                "url": (lk.attrib.get("href", "") if lk is not None else "").strip(),
-                "published": (
-                    e.findtext("atom:updated", default="", namespaces=ns)
-                    or e.findtext("atom:published", default="", namespaces=ns)
-                    or ""
-                ).strip(),
-                "crawled_at": now_jst_str(),
-            })
+def fetch_feed_items(target: dict[str, str], limit: int = 50) -> list[dict[str, Any]]:
+    resp = requests.get(target["url"].strip(), timeout=25, headers=HEADERS)
+    resp.raise_for_status()
+    root = ET.fromstring(resp.content)
+
+    rows: list[dict[str, Any]] = []
+    # 1. RSS 2.0
+    for elem in root.findall(".//item")[:limit]:
+        _, desc = strip_html(elem.findtext("description") or "")
+        rows.append(make_row(
+            target,
+            title=elem.findtext("title") or "",
+            url=elem.findtext("link") or "",
+            published=elem.findtext("pubDate") or "",
+            summary=desc,
+        ))
+    if rows:
+        return rows
+
+    # 2. RSS 1.0 / RDF（総務省など官公庁フィード）
+    rdf_ns = {
+        "rss": "http://purl.org/rss/1.0/",
+        "dc": "http://purl.org/dc/elements/1.1/",
+    }
+    for elem in root.findall(".//rss:item", rdf_ns)[:limit]:
+        _, desc = strip_html(elem.findtext("rss:description", default="", namespaces=rdf_ns) or "")
+        rows.append(make_row(
+            target,
+            title=elem.findtext("rss:title", default="", namespaces=rdf_ns) or "",
+            url=elem.findtext("rss:link", default="", namespaces=rdf_ns) or "",
+            published=elem.findtext("dc:date", default="", namespaces=rdf_ns) or "",
+            summary=desc,
+        ))
+    if rows:
+        return rows
+
+    # 3. Atom
+    atom_ns = {"atom": "http://www.w3.org/2005/Atom"}
+    for elem in root.findall(".//atom:entry", atom_ns)[:limit]:
+        link_el = elem.find("atom:link", atom_ns)
+        link = link_el.attrib.get("href", "") if link_el is not None else ""
+        _, desc = strip_html(
+            elem.findtext("atom:summary", default="", namespaces=atom_ns)
+            or elem.findtext("atom:content", default="", namespaces=atom_ns)
+            or ""
+        )
+        rows.append(make_row(
+            target,
+            title=elem.findtext("atom:title", default="", namespaces=atom_ns) or "",
+            url=link,
+            published=(
+                elem.findtext("atom:updated", default="", namespaces=atom_ns)
+                or elem.findtext("atom:published", default="", namespaces=atom_ns)
+                or ""
+            ),
+            summary=desc,
+        ))
     return rows
 
 
-def rebuild_sqlite():
-    ps = sorted(RAW_DIR.glob("*.parquet"))
-    if not ps:
+def fetch_hn_api_items(target: dict[str, str], limit: int = 30) -> list[dict[str, Any]]:
+    resp = requests.get(target["url"].strip(), timeout=20, headers=HEADERS)
+    resp.raise_for_status()
+    story_ids = resp.json()[:limit]
+
+    def _get_item(item_id: int) -> dict[str, Any] | None:
+        r = requests.get(f"https://hacker-news.firebaseio.com/v0/item/{item_id}.json", timeout=15, headers=HEADERS)
+        if r.status_code != 200:
+            return None
+        return r.json()
+
+    rows: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for item in pool.map(_get_item, story_ids):
+            if not item or not item.get("title"):
+                continue
+            item_id = item.get("id", "")
+            url = item.get("url") or f"https://news.ycombinator.com/item?id={item_id}"
+            ts = item.get("time")
+            pub = datetime.fromtimestamp(ts, tz=JST).strftime("%Y-%m-%d %H:%M:%S") if ts else ""
+            summary = f"score: {item.get('score', 0)} | comments: {item.get('descendants', 0)} | by: {item.get('by', '')}"
+            rows.append(make_row(target, title=item["title"], url=url, published=pub, summary=summary))
+    return rows
+
+
+def fetch_json_items(target: dict[str, str], limit: int = 50) -> list[dict[str, Any]]:
+    resp = requests.get(target["url"].strip(), timeout=25, headers=HEADERS)
+    resp.raise_for_status()
+    data = resp.json()
+    if isinstance(data, dict):
+        for key in ("items", "results", "data", "articles", "entries"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+    if not isinstance(data, list):
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for item in data[:limit]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("name") or item.get("id") or "")
+        url = str(item.get("url") or item.get("link") or item.get("html_url") or target["url"])
+        pub = str(item.get("published") or item.get("date") or item.get("updated_at") or item.get("created_at") or "")
+        summary = str(item.get("summary") or item.get("description") or "")
+        rows.append(make_row(target, title=title, url=url, published=pub, summary=summary))
+    return rows
+
+
+def fetch_html_snapshot(target: dict[str, str]) -> list[dict[str, Any]]:
+    resp = requests.get(target["url"].strip(), timeout=25, headers=HEADERS)
+    resp.raise_for_status()
+    page_title, plain_text = strip_html(resp.text)
+    content_hash = hashlib.sha256(plain_text.encode("utf-8")).hexdigest()[:16]
+    display_title = f"{page_title or target.get('name', 'Snapshot')} [hash:{content_hash[:8]}]"
+    return [
+        make_row(
+            target,
+            title=display_title,
+            url=target["url"].strip(),
+            published=now_jst_str(),
+            summary=plain_text[:500],
+            content_hash=content_hash,
+        )
+    ]
+
+
+def fetch_target(target: dict[str, str]) -> list[dict[str, Any]]:
+    stype = target.get("source_type", "").strip().lower()
+    if stype in ("rss", "atom", "rdf"):
+        return fetch_feed_items(target)
+    if stype == "hn_api":
+        return fetch_hn_api_items(target)
+    if stype == "json":
+        return fetch_json_items(target)
+    if stype == "html":
+        return fetch_html_snapshot(target)
+    return []
+
+
+def rebuild_sqlite() -> int:
+    parquet_files = sorted(RAW_DIR.glob("*.parquet"))
+    if not parquet_files:
         return 0
-    df = pd.concat([pd.read_parquet(p) for p in ps], ignore_index=True)
-    if "url" in df.columns:
-        df = df.drop_duplicates(subset=["url"], keep="last")
+
+    frames = [pd.read_parquet(p) for p in parquet_files]
+    merged = pd.concat(frames, ignore_index=True)
+    for col in ("source_type", "summary", "content_hash"):
+        if col not in merged.columns:
+            merged[col] = ""
+        merged[col] = merged[col].fillna("")
+
+    if "url" in merged.columns:
+        merged = merged.drop_duplicates(subset=["url", "content_hash"], keep="last")
+
     if SQLITE_PATH.exists():
         SQLITE_PATH.unlink()
     with sqlite3.connect(SQLITE_PATH) as conn:
-        df.to_sql("items", conn, if_exists="replace", index=False)
-    return len(df)
+        merged.to_sql("items", conn, if_exists="replace", index=False)
+    return len(merged)
 
 
-def main():
+def main() -> None:
     runner = os.environ.get("RUNNER_NAME", "GitHub Actions")
-    ensure_dirs()
+    ensure_dirs_and_templates()
+
     try:
-        with TARGETS_CSV.open("r", newline="", encoding="utf-8-sig") as f:
-            targets = [
-                r for r in csv.DictReader(f)
-                if str(r.get("enabled", "")).strip().upper() == "TRUE" and r.get("url")
-            ]
-        rows = []
+        targets = load_active_targets()
+        collected: list[dict[str, Any]] = []
+        errors: list[str] = []
+
         for t in targets:
-            if "example.com" not in t["url"] and t.get("source_type", "").strip().lower() in ("rss", "atom"):
-                rows.extend(fetch_rss(t))
-        if not rows:
-            append_log(runner, "rss_crawl", "SUCCESS", 0, "-", "有効な対象なし（初回テンプレート生成）")
+            if "example.com" in t["url"]:
+                continue
+            try:
+                rows = fetch_target(t)
+                collected.extend(rows)
+                print(f"[OK] {t.get('name')} ({t.get('source_type')}): {len(rows)} 件")
+            except Exception as exc:
+                msg = f"{t.get('name')}: {exc}"
+                errors.append(msg)
+                print(f"[WARN] {msg}")
+
+        if not collected:
+            status = "ERROR" if errors else "SUCCESS"
+            append_log(
+                runner=runner,
+                job_name="multi_source_crawl",
+                status=status,
+                records_added=0,
+                output_file="-",
+                message="; ".join(errors)[:300] if errors else "有効な対象から新規レコードは取得されませんでした。",
+            )
             return
-        df = pd.DataFrame(rows)
-        pname = f"crawl_{now_jst().strftime('%Y%m%d_%H%M%S')}.parquet"
-        df.to_parquet(RAW_DIR / pname, index=False)
-        total = rebuild_sqlite()
+
+        df = pd.DataFrame(collected)
+        parquet_name = f"crawl_{now_jst().strftime('%Y%m%d_%H%M%S')}.parquet"
+        df.to_parquet(RAW_DIR / parquet_name, index=False)
+        total_rows = rebuild_sqlite()
+
+        status = "PARTIAL" if errors else "SUCCESS"
+        msg = f"Parquet保存完了・SQLite更新済み（累計 {total_rows} 件）"
+        if errors:
+            msg += f" / 一部失敗({len(errors)}件): " + "; ".join(errors)
         append_log(
-            runner, "rss_crawl", "SUCCESS", len(df),
-            f"raw_parquet/{pname}", f"Parquet保存・SQLite更新（累計 {total} 件）",
+            runner=runner,
+            job_name="multi_source_crawl",
+            status=status,
+            records_added=len(df),
+            output_file=f"raw_parquet/{parquet_name}",
+            message=msg[:300],
         )
-    except Exception as e:
-        append_log(runner, "rss_crawl", "ERROR", 0, "-", str(e)[:300])
+    except Exception as exc:
+        append_log(
+            runner=runner,
+            job_name="multi_source_crawl",
+            status="ERROR",
+            records_added=0,
+            output_file="-",
+            message=str(exc)[:300],
+        )
         raise
 
 
