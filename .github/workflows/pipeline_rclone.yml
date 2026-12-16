@@ -1,18 +1,15 @@
-name: Work space Pipeline (rclone)
+name: Daily Pipeline (rclone v2)
 
 on:
   schedule:
-    # 毎日 01:05 JST（UTC 16:05）に自動実行
-    - cron: "5 16 * * *"
+    - cron: "5 16 * * *" # 毎日 01:05 JST
   workflow_dispatch:
 
-env:
-  RCLONE_REMOTE: "gdrive"
-  DRIVE_BASE_DIR: "Work space"
-
 jobs:
-  run-pipeline:
+  crawl:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,63 +22,63 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas pyarrow requests
+          if [ -f requirements_v2.txt ]; then
+            pip install -r requirements_v2.txt
+          else
+            pip install -r requirements.txt
+          fi
 
       - name: Install rclone
         run: |
-          curl -fsSL -O https://downloads.rclone.org/rclone-current-linux-amd64.zip
-          unzip -q rclone-current-linux-amd64.zip
-          sudo mv rclone-*-linux-amd64/rclone /usr/local/bin/
-          rm -rf rclone-current-linux-amd64.zip rclone-*-linux-amd64
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
 
-      - name: Configure rclone from existing secrets
+      - name: Configure rclone (gdrive)
         env:
           RCLONE_CLIENT_ID: ${{ secrets.RCLONE_CLIENT_ID }}
           RCLONE_CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
           RCLONE_TOKEN: ${{ secrets.RCLONE_TOKEN }}
         run: |
-          python - << 'EOF'
+          python3 - << 'EOF'
           import json, os
           from pathlib import Path
 
-          tok_raw = os.environ["RCLONE_TOKEN"].strip()
-          tok_data = json.loads(tok_raw)
-          tok_data.pop("expires_in", None)
-          tok_data["expiry"] = "2000-01-01T00:00:00Z"
-          tok_compact = json.dumps(tok_data, separators=(",", ":"))
+          token_raw = os.environ["RCLONE_TOKEN"].strip()
+          try:
+              tok = json.loads(token_raw)
+              tok["expiry"] = "2000-01-01T00:00:00Z"
+              token_str = json.dumps(tok, ensure_ascii=False)
+          except Exception:
+              token_str = token_raw
 
           conf_dir = Path.home() / ".config" / "rclone"
           conf_dir.mkdir(parents=True, exist_ok=True)
-          conf_path = conf_dir / "rclone.conf"
-          conf_path.write_text(
+          (conf_dir / "rclone.conf").write_text(
               "[gdrive]\n"
               "type = drive\n"
+              f"client_id = {os.environ['RCLONE_CLIENT_ID']}\n"
+              f"client_secret = {os.environ['RCLONE_CLIENT_SECRET']}\n"
               "scope = drive\n"
-              f"client_id = {os.environ['RCLONE_CLIENT_ID'].strip()}\n"
-              f"client_secret = {os.environ['RCLONE_CLIENT_SECRET'].strip()}\n"
-              f"token = {tok_compact}\n",
+              f"token = {token_str}\n",
               encoding="utf-8",
           )
-          conf_path.chmod(0o600)
           EOF
 
-      - name: Pull existing config and parquet files from Work space
+      - name: Pull _config and db from Google Drive
         run: |
-          mkdir -p ./work/_config ./work/raw_parquet ./work/db
-          rclone copy "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/_config" ./work/_config || true
-          rclone copy "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/raw_parquet" ./work/raw_parquet || true
+          mkdir -p workspace/_config workspace/db workspace/raw_parquet
+          rclone copy "gdrive:Work space/_config" ./workspace/_config --include "crawl_targets.csv" --include "run_logs.csv"
+          rclone copy "gdrive:Work space/db" ./workspace/db --include "app.sqlite"
 
-      - name: Run Python pipeline
+      - name: Run crawler v2 (full text + YouTube transcripts + FTS5)
         env:
-          WORK_DIR: "./work"
-          RUNNER_NAME: "GitHub Actions ${{ github.run_number }}"
+          WORKSPACE_DIR: workspace
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
-        run: python run_pipeline_rclone.py
-
-      - name: Push updated files back to Work space
         run: |
-          rclone copy ./work/_config "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/_config"
-          rclone copy ./work/raw_parquet "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/raw_parquet"
-          if [ -f ./work/db/app.sqlite ]; then
-            rclone copy ./work/db/app.sqlite "${RCLONE_REMOTE}:${DRIVE_BASE_DIR}/db"
-          fi
+          python crawl_to_drive_v2.py
+
+      - name: Push updated data to Google Drive
+        run: |
+          rclone copy ./workspace/raw_parquet "gdrive:Work space/raw_parquet"
+          rclone copy ./workspace/db "gdrive:Work space/db" --include "app.sqlite" --include "latest_digest.md"
+          rclone copy ./workspace/_config "gdrive:Work space/_config" --include "run_logs.csv"
