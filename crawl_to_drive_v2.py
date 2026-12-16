@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-Work space Multi-Source Archiver (v2.1 - Japanese FTS5 Trigram)
+Work space Multi-Source Archiver (v2.2)
 - Reads _config/crawl_targets.csv (rss / atom / rdf / hn_api / html / yt_trending)
 - Archives FULL article text via trafilatura (never downloads video/audio binaries)
-- Archives YouTube transcript text ONLY via youtube-transcript-api
-- Saves zstd-compressed daily Parquet + updates SQLite
+- Archives YouTube transcript text ONLY (with fast-fail circuit breaker on cloud IP block)
+- URL-based deduplication + automatic one-time duplicate cleanup
 - External-content FTS5 (tokenize='trigram') for fast Japanese & English substring search
-  with zero duplicate text storage and automatic trigger sync
-- Appends run_logs.csv and refreshes db/latest_digest.md
+- Saves zstd-compressed daily Parquet + updates SQLite + refreshes db/latest_digest.md
 """
 
 import csv
@@ -39,10 +38,11 @@ DIGEST_PATH = WORK_DIR / "db" / "latest_digest.md"
 
 YOUTUBE_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
 RUNNER_NAME = f"GitHub Actions {os.environ.get('GITHUB_RUN_NUMBER', 'local')}"
-USER_AGENT = "Mozilla/5.0 (compatible; PersonalArchiver/2.1)"
+USER_AGENT = "Mozilla/5.0 (compatible; PersonalArchiver/2.2)"
 
 MAX_FULLTEXT_PER_RUN = int(os.environ.get("MAX_FULLTEXT_PER_RUN", "250"))
 MAX_TRANSCRIPTS_PER_RUN = int(os.environ.get("MAX_TRANSCRIPTS_PER_RUN", "80"))
+YT_TRANSCRIPT_FAIL_LIMIT = 3  # Stop retrying YouTube transcripts if cloud IP is blocked
 MAX_FULLTEXT_CHARS = 50_000
 MAX_TRANSCRIPT_CHARS = 60_000
 REQUEST_TIMEOUT = 12
@@ -52,8 +52,8 @@ SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": USER_AGENT})
 
 
-# ---- SQLite Schema, Migration & Japanese FTS5 Trigram ----
-def init_db(conn: sqlite3.Connection) -> None:
+# ---- SQLite Schema, Deduplication & Japanese FTS5 Trigram ----
+def init_db(conn: sqlite3.Connection) -> int:
     cur = conn.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS items (
@@ -88,7 +88,30 @@ def init_db(conn: sqlite3.Connection) -> None:
     cur.execute("CREATE INDEX IF NOT EXISTS idx_items_hash ON items(content_hash)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_items_cat_date ON items(category, crawled_at)")
 
-    # Check if items_fts exists with trigram + external content; migrate if missing or outdated
+    # Clean up any duplicate URLs (except html ToS snapshots which track changes over time)
+    # Keep the row with the longest full_text, then latest rowid
+    before_cnt = cur.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+    cur.execute("""
+        DELETE FROM items
+        WHERE source_type != 'html'
+          AND url IS NOT NULL AND url != ''
+          AND rowid NOT IN (
+              SELECT keep_rowid FROM (
+                  SELECT rowid AS keep_rowid,
+                         ROW_NUMBER() OVER (
+                             PARTITION BY url
+                             ORDER BY LENGTH(COALESCE(full_text, '')) DESC,
+                                      LENGTH(COALESCE(transcript, '')) DESC,
+                                      rowid DESC
+                         ) AS rn
+                  FROM items
+                  WHERE source_type != 'html' AND url IS NOT NULL AND url != ''
+              ) WHERE rn = 1
+          )
+    """)
+    deduped = before_cnt - cur.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+
+    # Setup or rebuild external-content FTS5 trigram table
     fts_row = cur.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='items_fts'"
     ).fetchone()
@@ -104,7 +127,6 @@ def init_db(conn: sqlite3.Connection) -> None:
         cur.execute("DROP TRIGGER IF EXISTS items_au")
         cur.execute("DROP TABLE IF EXISTS items_fts")
 
-        # External-content FTS5 with trigram tokenizer (fast Japanese & English substring search, no text duplication)
         cur.execute("""
             CREATE VIRTUAL TABLE items_fts USING fts5(
                 title,
@@ -118,7 +140,6 @@ def init_db(conn: sqlite3.Connection) -> None:
                 tokenize='trigram'
             )
         """)
-        # Keep items_fts automatically synced on INSERT / DELETE / UPDATE
         cur.execute("""
             CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN
                 INSERT INTO items_fts(rowid, title, summary, full_text, transcript, url, category)
@@ -139,18 +160,21 @@ def init_db(conn: sqlite3.Connection) -> None:
                 VALUES (new.rowid, new.title, new.summary, new.full_text, new.transcript, new.url, new.category);
             END
         """)
-        # Index all pre-existing historical rows
+        cur.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')")
+    elif deduped > 0:
         cur.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')")
 
     conn.commit()
+    return deduped
 
 
-def get_already_archived(conn: sqlite3.Connection) -> tuple[set[str], set[str], set[str]]:
+def get_already_archived(conn: sqlite3.Connection) -> tuple[set[str], set[str], set[str], set[str]]:
     cur = conn.cursor()
     existing_hashes = {r[0] for r in cur.execute("SELECT content_hash FROM items WHERE content_hash IS NOT NULL")}
+    existing_urls = {r[0] for r in cur.execute("SELECT url FROM items WHERE source_type != 'html' AND url IS NOT NULL")}
     archived_fulltext = {r[0] for r in cur.execute("SELECT url FROM items WHERE full_text IS NOT NULL AND LENGTH(full_text) > 100")}
     archived_transcript = {r[0] for r in cur.execute("SELECT url FROM items WHERE transcript IS NOT NULL AND LENGTH(transcript) > 50")}
-    return existing_hashes, archived_fulltext, archived_transcript
+    return existing_hashes, existing_urls, archived_fulltext, archived_transcript
 
 
 # ---- Helpers ----
@@ -340,7 +364,7 @@ def crawl_yt_trending(target: dict, now_iso: str) -> list[dict]:
     return rows
 
 
-# ---- Enrichment (Full Text & YouTube Transcripts) ----
+# ---- Enrichment (Full Text & YouTube Transcripts with Circuit Breaker) ----
 def enrich_rows(
     rows: list[dict],
     archived_fulltext: set[str],
@@ -375,12 +399,18 @@ def enrich_rows(
                 ft_ok += 1
 
     tr_ok = 0
+    consecutive_yt_fails = 0
     for idx, vid, _ in yt_targets:
+        if consecutive_yt_fails >= YT_TRANSCRIPT_FAIL_LIMIT:
+            break  # Cloud IP likely blocked by YouTube; skip remaining to save runtime
         tr = fetch_youtube_transcript(vid)
         if tr:
             rows[idx]["transcript"] = tr
             rows[idx]["text_archived_at"] = now_iso
             tr_ok += 1
+            consecutive_yt_fails = 0
+        else:
+            consecutive_yt_fails += 1
 
     return ft_ok, tr_ok
 
@@ -431,8 +461,8 @@ def main() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     conn = sqlite3.connect(DB_PATH)
-    init_db(conn)
-    existing_hashes, archived_fulltext, archived_transcript = get_already_archived(conn)
+    deduped = init_db(conn)
+    existing_hashes, existing_urls, archived_fulltext, archived_transcript = get_already_archived(conn)
 
     with open(CONFIG_CSV, "r", encoding="utf-8-sig", newline="") as f:
         targets = [r for r in csv.DictReader(f) if str(r.get("enabled", "")).strip().upper() == "TRUE"]
@@ -462,41 +492,14 @@ def main() -> None:
         df = pd.DataFrame(all_rows)
         df.to_parquet(WORK_DIR / parquet_name, index=False, compression="zstd")
 
-        # Insert new records (items_ai trigger automatically updates items_fts without duplicates)
-        new_rows = [r for r in all_rows if r["content_hash"] not in existing_hashes]
-        if new_rows:
-            cur = conn.cursor()
-            cur.executemany("""
-                INSERT INTO items (
-                    target_id, source_name, category, title, url, published, crawled_at,
-                    source_type, summary, content_hash, views, likes, comments,
-                    full_text, transcript, text_archived_at
-                ) VALUES (
-                    :target_id, :source_name, :category, :title, :url, :published, :crawled_at,
-                    :source_type, :summary, :content_hash, :views, :likes, :comments,
-                    :full_text, :transcript, :text_archived_at
-                )
-            """, new_rows)
-            conn.commit()
-
-    total_count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-    write_latest_digest(conn, ts_str)
-    conn.close()
-
-    status = "PARTIAL" if errors else "SUCCESS"
-    msg = f"Parquet保存・SQLite更新（累計 {total_count} 件 / 本文保存 {ft_ok} 件 / 字幕保存 {tr_ok} 件）"
-    if errors:
-        msg += f" / 一部失敗({len(errors)}件): " + "; ".join(errors[:3])
-
-    log_exists = RUN_LOGS_CSV.exists()
-    with open(RUN_LOGS_CSV, "a", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        if not log_exists:
-            w.writerow(["run_id", "timestamp", "runner", "job_name", "status", "records_added", "output_file", "message"])
-        w.writerow([run_id, ts_str, RUNNER_NAME, "multi_source_crawl", status, len(all_rows), parquet_name, msg])
-
-    print(f"[{status}] {run_id}: fetched={len(all_rows)}, total={total_count}, fulltext={ft_ok}, transcripts={tr_ok}, errors={len(errors)}")
-
-
-if __name__ == "__main__":
-    main()
+        # URL-based deduplication for articles/videos; hash-based for HTML ToS snapshots
+        new_rows = []
+        seen_urls_this_run: set[str] = set()
+        for r in all_rows:
+            if r["source_type"] == "html":
+                if r["content_hash"] not in existing_hashes:
+                    new_rows.append(r)
+                    existing_hashes.add(r["content_hash"])
+            else:
+                if r["url"] not in existing_urls and r["url"] not in seen_urls_this_run:
+                    new_rows.appen
