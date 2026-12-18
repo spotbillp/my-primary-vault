@@ -502,4 +502,53 @@ def main() -> None:
                     existing_hashes.add(r["content_hash"])
             else:
                 if r["url"] not in existing_urls and r["url"] not in seen_urls_this_run:
-                    new_rows.appen
+                    new_rows.append(r)
+                    seen_urls_this_run.add(r["url"])
+                elif r["full_text"] and r["url"] in existing_urls:
+                    # Backfill full_text onto existing URL row if it previously lacked full_text
+                    conn.execute(
+                        "UPDATE items SET full_text = ?, text_archived_at = ? WHERE url = ? AND (full_text IS NULL OR LENGTH(full_text) <= 100)",
+                        (r["full_text"], r["text_archived_at"], r["url"]),
+                    )
+
+        if new_rows:
+            cur = conn.cursor()
+            cur.executemany("""
+                INSERT INTO items (
+                    target_id, source_name, category, title, url, published, crawled_at,
+                    source_type, summary, content_hash, views, likes, comments,
+                    full_text, transcript, text_archived_at
+                ) VALUES (
+                    :target_id, :source_name, :category, :title, :url, :published, :crawled_at,
+                    :source_type, :summary, :content_hash, :views, :likes, :comments,
+                    :full_text, :transcript, :text_archived_at
+                )
+            """, new_rows)
+        conn.commit()
+
+    if deduped > 0:
+        conn.execute("VACUUM")
+
+    total_count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+    write_latest_digest(conn, ts_str)
+    conn.close()
+
+    status = "PARTIAL" if errors else "SUCCESS"
+    msg = f"Parquet保存・SQLite更新（累計 {total_count} 件 / 本文保存 {ft_ok} 件 / 字幕保存 {tr_ok} 件）"
+    if deduped > 0:
+        msg += f" / 重複整理 {deduped} 件"
+    if errors:
+        msg += f" / 一部失敗({len(errors)}件): " + "; ".join(errors[:3])
+
+    log_exists = RUN_LOGS_CSV.exists()
+    with open(RUN_LOGS_CSV, "a", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        if not log_exists:
+            w.writerow(["run_id", "timestamp", "runner", "job_name", "status", "records_added", "output_file", "message"])
+        w.writerow([run_id, ts_str, RUNNER_NAME, "multi_source_crawl", status, len(all_rows), parquet_name, msg])
+
+    print(f"[{status}] {run_id}: fetched={len(all_rows)}, total={total_count}, fulltext={ft_ok}, transcripts={tr_ok}, deduped={deduped}, errors={len(errors)}")
+
+
+if __name__ == "__main__":
+    main()
