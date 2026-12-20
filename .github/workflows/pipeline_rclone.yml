@@ -1,14 +1,15 @@
-name: Daily Pipeline (rclone v2)
+name: Daily Knowledge Pipeline (rclone)
 
 on:
   schedule:
-    - cron: "5 16 * * *" # 毎日 01:05 JST
+    # 毎日 午前1:05 JST (UTC 16:05)
+    - cron: "5 16 * * *"
   workflow_dispatch:
 
 jobs:
-  crawl:
+  run-pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -24,14 +25,16 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements_v2.txt ]; then
             pip install -r requirements_v2.txt
-          else
+          elif [ -f requirements.txt ]; then
             pip install -r requirements.txt
+          else
+            pip install feedparser pandas pyarrow requests beautifulsoup4 lxml html2text trafilatura youtube-transcript-api
           fi
 
       - name: Install rclone
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq rclone
+          sudo apt-get update
+          sudo apt-get install -y rclone
 
       - name: Configure rclone (gdrive)
         env:
@@ -39,46 +42,50 @@ jobs:
           RCLONE_CLIENT_SECRET: ${{ secrets.RCLONE_CLIENT_SECRET }}
           RCLONE_TOKEN: ${{ secrets.RCLONE_TOKEN }}
         run: |
-          python3 - << 'EOF'
+          mkdir -p ~/.config/rclone
+          python - << 'EOF'
           import json, os
           from pathlib import Path
 
-          token_raw = os.environ["RCLONE_TOKEN"].strip()
+          raw_token = os.environ["RCLONE_TOKEN"].strip()
           try:
-              tok = json.loads(token_raw)
-              tok["expiry"] = "2000-01-01T00:00:00Z"
-              token_str = json.dumps(tok, ensure_ascii=False)
+              token_obj = json.loads(raw_token)
+              token_obj["expiry"] = "2000-01-01T00:00:00Z"
+              token_str = json.dumps(token_obj, separators=(",", ":"))
           except Exception:
-              token_str = token_raw
+              token_str = raw_token
 
-          conf_dir = Path.home() / ".config" / "rclone"
-          conf_dir.mkdir(parents=True, exist_ok=True)
-          (conf_dir / "rclone.conf").write_text(
+          conf = (
               "[gdrive]\n"
               "type = drive\n"
-              f"client_id = {os.environ['RCLONE_CLIENT_ID']}\n"
-              f"client_secret = {os.environ['RCLONE_CLIENT_SECRET']}\n"
+              f"client_id = {os.environ['RCLONE_CLIENT_ID'].strip()}\n"
+              f"client_secret = {os.environ['RCLONE_CLIENT_SECRET'].strip()}\n"
               "scope = drive\n"
-              f"token = {token_str}\n",
-              encoding="utf-8",
+              f"token = {token_str}\n"
           )
+          Path.home().joinpath(".config/rclone/rclone.conf").write_text(conf, encoding="utf-8")
           EOF
 
-      - name: Pull _config and db from Google Drive
+      - name: Pull Work space files from Google Drive
         run: |
           mkdir -p workspace/_config workspace/db workspace/raw_parquet
-          rclone copy "gdrive:Work space/_config" ./workspace/_config --include "crawl_targets.csv" --include "run_logs.csv"
-          rclone copy "gdrive:Work space/db" ./workspace/db --include "app.sqlite"
+          rclone copy "gdrive:Work space/_config" workspace/_config
+          rclone copy "gdrive:Work space/db" workspace/db
 
-      - name: Run crawler v2 (full text + YouTube transcripts + FTS5)
+      - name: Setup muse-xkit
+        run: |
+          git clone --depth 1 https://github.com/Jonnyhlkw/muse-xkit.git /tmp/muse-xkit
+
+      - name: Run crawler
         env:
           WORKSPACE_DIR: workspace
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
-        run: |
-          python crawl_to_drive_v2.py
+          XKIT_SCRIPT: /tmp/muse-xkit/scripts/xkit.py
+          XKIT_TOR_AUTOPROBE: "0"
+        run: python crawl_to_drive_v2.py
 
       - name: Push updated data to Google Drive
         run: |
-          rclone copy ./workspace/raw_parquet "gdrive:Work space/raw_parquet"
-          rclone copy ./workspace/db "gdrive:Work space/db" --include "app.sqlite" --include "latest_digest.md"
-          rclone copy ./workspace/_config "gdrive:Work space/_config" --include "run_logs.csv"
+          rclone copy workspace/raw_parquet "gdrive:Work space/raw_parquet"
+          rclone copy workspace/db "gdrive:Work space/db"
+          rclone copy workspace/_config/run_logs.csv "gdrive:Work space/_config"
