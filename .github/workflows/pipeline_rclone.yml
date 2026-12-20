@@ -76,13 +76,20 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/Jonnyhlkw/muse-xkit.git /tmp/muse-xkit
 
-      - name: Run crawler
+      - name: Run crawler (from Google Drive _config)
         env:
           WORKSPACE_DIR: workspace
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           XKIT_SCRIPT: /tmp/muse-xkit/scripts/xkit.py
           XKIT_TOR_AUTOPROBE: "0"
-        run: python crawl_to_drive_v2.py
+        run: |
+          if [ -f workspace/_config/crawl_to_drive_v2.py ]; then
+            echo "Running crawler from Google Drive: workspace/_config/crawl_to_drive_v2.py"
+            python workspace/_config/crawl_to_drive_v2.py
+          else
+            echo "Fallback to repo crawler: crawl_to_drive_v2.py"
+            python crawl_to_drive_v2.py
+          fi
 
       - name: Push updated data to Google Drive
         run: |
