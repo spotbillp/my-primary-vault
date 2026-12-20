@@ -571,4 +571,54 @@ def main() -> None:
                 views=COALESCE(excluded.views, items.views),
                 likes=COALESCE(excluded.likes, items.likes),
                 comments=COALESCE(excluded.comments, items.comments),
- 
+                 full_text=CASE WHEN LENGTH(excluded.full_text) > 0 THEN excluded.full_text ELSE items.full_text END,
+                text_archived_at=CASE WHEN LENGTH(excluded.full_text) > 0 THEN excluded.text_archived_at ELSE items.text_archived_at END
+            """,
+            (
+                rec["url"],
+                rec["target_id"],
+                rec["source_name"],
+                rec["category"],
+                rec["title"],
+                rec["published"],
+                rec["crawled_at"],
+                rec["source_type"],
+                rec["summary"],
+                rec["content_hash"],
+                rec["views"],
+                rec["likes"],
+                rec["comments"],
+                rec["full_text"],
+                rec["transcript"],
+                rec["text_archived_at"],
+            ),
+        )
+    conn.commit()
+
+    total_db, _, _ = write_digest(conn, run_ts)
+    conn.close()
+
+    status = "SUCCESS" if not errors else "PARTIAL"
+    msg = f"Parquet保存・SQLite更新（累計 {total_db} 件 / 本文保存 {ft_saved_this_run} 件 / 字幕保存 0 件）"
+    if errors:
+        msg += f" / 一部失敗({len(errors)}件): " + " ; ".join(errors[:3])
+
+    append_run_log(
+        {
+            "run_id": run_id,
+            "timestamp": run_ts,
+            "runner": f"GitHub Actions {GITHUB_RUN_NUMBER}",
+            "job_name": "multi_source_crawl",
+            "status": status,
+            "records_added": len(all_records),
+            "output_file": f"raw_parquet/{parquet_name}",
+            "message": msg,
+        }
+    )
+    print(f"[{status}] {run_id}: {len(all_records)} rows -> {parquet_name}")
+    if errors:
+        print("Errors:", errors, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
